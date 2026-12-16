@@ -1,0 +1,421 @@
+"""延时素材增稳 + 山体锁定 + 交付编码（H.264 High 10 / MP4 / SDR Rec.709）。
+
+子命令：
+  run      完整流程：配准 -> 对齐 -> 山体锁帧 -> 4K 母版 + 1080p 对比片
+  probe    只看素材的抖动与亮度，不渲染
+
+设计要点
+  1. 配准只在山体 ROI 内提特征，云不参与运动估计，山脊不会被网格变形扭曲
+  2. 只用平移分量（旋转/缩放已在实测中证明可忽略），单次重采样到输出分辨率
+  3. 天际线掩膜内做时域平均锁死山体，天空逐帧保留，云的流动不丢
+  4. 母版编码参数照 8KRAW H264 10bit SDR.epr：MP4 / avc1 / STD / High 10 / 120Mbps
+
+原始素材只读，任何输出都写到 --out 指定目录。
+"""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from collections import deque
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+try:
+    import imageio_ffmpeg
+except ImportError:  # 允许直接指定系统 ffmpeg
+    imageio_ffmpeg = None
+
+PROXY_W = 1920          # 配准用的代理宽度
+MARGIN = 24             # 四边安全边距（原始像素）
+SAMPLE_EVERY = 12       # 中值采样间隔（帧）
+LOCK_WIN = 21           # 山体锁定的滑动平均窗口
+SKY_THR = 5.0           # 天际线边缘阈值
+JPEG_EXT = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
+
+
+# ---------------------------------------------------------------- 基础工具
+def natural_key(p: Path):
+    digits = "".join(c if c.isdigit() else " " for c in p.stem).split()
+    return [int(d) if d.isdigit() else 0 for d in digits] or [0]
+
+
+def imread_any(path: Path):
+    with open(path, "rb") as f:
+        buf = np.frombuffer(f.read(), dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"无法解码: {path}")
+    return img
+
+
+def ffmpeg_exe(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    if imageio_ffmpeg is not None:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    return "ffmpeg"
+
+
+def bandpass(g, sigma=5.0):
+    z = np.log2(np.maximum(g.astype(np.float32), 60.0))
+    z -= cv2.GaussianBlur(z, (0, 0), sigma)
+    return np.uint8(np.clip(128.0 + 60.0 * z, 0, 255))
+
+
+def list_frames(src: Path):
+    files = sorted([p for p in src.iterdir()
+                    if p.is_file() and p.suffix.lower() in JPEG_EXT], key=natural_key)
+    if not files:
+        raise SystemExit(f"{src} 里没有找到图片序列")
+    return files
+
+
+# ---------------------------------------------------------------- 阶段1 配准
+def measure(files, roi, collect_samples=True):
+    """返回 shifts(原始像素), orig_w/h, 以及对齐后的低分辨率样本（用于中值/掩膜）。"""
+    ref = None
+    pts = None
+    mask = None
+    k = 1.0
+    orig_w = orig_h = 0
+    shifts = []
+    samples = []
+    sample_idx = set(range(0, len(files), max(1, len(files) // SAMPLE_EVERY or 1)))
+
+    for i, p in enumerate(files):
+        full = imread_any(p)
+        if ref is None:
+            orig_h, orig_w = full.shape[:2]
+            k = orig_w / PROXY_W
+        g = cv2.cvtColor(full, cv2.COLOR_BGR2GRAY)
+        pw = PROXY_W
+        ph = int(round(orig_h / k))
+        g = cv2.resize(g, (pw, ph), interpolation=cv2.INTER_AREA)
+        g = bandpass(g)
+
+        if ref is None:
+            ref = g
+            x0, y0 = int(roi[0] * pw), int(roi[1] * ph)
+            x1, y1 = int(roi[2] * pw), int(roi[3] * ph)
+            mask = np.zeros_like(ref)
+            mask[y0:y1, x0:x1] = 255
+            pts = cv2.goodFeaturesToTrack(ref, 1400, 0.008, 10, mask=mask, blockSize=7)
+            if pts is None or len(pts) < 12:
+                raise SystemExit("ROI 内特征点不足，换个 --roi")
+            shifts.append((0.0, 0.0, len(pts), 1.0))
+            if collect_samples and i in sample_idx:
+                samples.append(cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA))
+            continue
+
+        q, st, err = cv2.calcOpticalFlowPyrLK(ref, g, pts, None, winSize=(31, 31), maxLevel=3)
+        good = (st.ravel() == 1) & (err.ravel() < 18)
+        aa = pts.reshape(-1, 2)[good]
+        bb = q.reshape(-1, 2)[good]
+        if len(aa) < 12:
+            raise SystemExit(f"第 {i} 帧跟踪丢失，检查 --roi 是否落在真实地形上")
+        A, inl = cv2.estimateAffinePartial2D(aa, bb, method=cv2.RANSAC,
+                                             ransacReprojThreshold=0.8, confidence=0.999)
+        if A is None:
+            raise SystemExit(f"第 {i} 帧变换求解失败")
+        cx, cy = (pw - 1) / 2.0, (ph - 1) / 2.0
+        dx = (A[0, 2] + A[0, 0] * cx + A[0, 1] * cy - cx) * k
+        dy = (A[1, 2] + A[1, 0] * cx + A[1, 1] * cy - cy) * k
+        shifts.append((dx, dy, int((inl.ravel() == 1).sum()), float((inl.ravel() == 1).mean())))
+
+        if collect_samples and i in sample_idx:
+            M = np.array([[1, 0, -dx / k], [0, 1, -dy / k]], np.float64)
+            samples.append(cv2.warpAffine(cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA),
+                                          M, (pw, ph), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                          borderMode=cv2.BORDER_REPLICATE))
+        if (i + 1) % 60 == 0 or i + 1 == len(files):
+            print(f"  配准 {i+1}/{len(files)}", flush=True)
+
+    return np.array(shifts), orig_w, orig_h, samples
+
+
+# ---------------------------------------------------------------- 掩膜
+def build_mask(samples):
+    """时间中值 -> 逐列天际线 -> 羽化 alpha（0..1，数值越低越靠天）。"""
+    small = np.stack(samples).astype(np.float32)
+    med = np.clip(np.median(small, axis=0), 0, 255).astype(np.uint8)
+    gray = cv2.cvtColor(med, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gray = cv2.GaussianBlur(gray, (0, 0), 1.5)
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)) / 8.0
+    hs, ws = gray.shape
+    y_start, y_end = int(0.10 * hs), int(0.78 * hs)
+
+    skyline = np.full(ws, y_end, dtype=np.float64)
+    for x in range(ws):
+        col = gy[y_start:y_end, x]
+        idx = np.where(col > SKY_THR)[0]
+        if idx.size:
+            skyline[x] = y_start + idx[0]
+
+    try:
+        from scipy.ndimage import median_filter
+        skyline = median_filter(skyline, size=41, mode="nearest")
+    except ImportError:
+        skyline = cv2.medianBlur(skyline.astype(np.float32).reshape(1, -1), 41).ravel().astype(np.float64)
+
+    m = np.zeros((hs, ws), np.uint8)
+    for x in range(ws):
+        m[max(0, int(skyline[x]) - 10):, x] = 255
+    alpha = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), 7)
+    return med, skyline, alpha
+
+
+# ---------------------------------------------------------------- 文字标注
+def _font(size):
+    from PIL import ImageFont
+    for path in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf",
+                 "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"):
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def tag_panel(img, title, sub, f_big, f_small):
+    from PIL import Image, ImageDraw
+    pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    d = ImageDraw.Draw(pil)
+    d.text((18, 12), title, font=f_big, fill=(255, 255, 255), stroke_width=4, stroke_fill=(0, 0, 0))
+    d.text((18, 52), sub, font=f_small, fill=(225, 225, 225), stroke_width=3, stroke_fill=(0, 0, 0))
+    return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+
+
+# ---------------------------------------------------------------- 主流程
+def cmd_run(a):
+    src = a.source.resolve()
+    outdir = a.out.resolve()
+    if src == outdir or src in outdir.parents:
+        raise SystemExit("输出目录不能放在源素材里，原始 JPG 必须保持原样")
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    files = list_frames(src)
+    if a.limit:
+        files = files[:a.limit]
+    if len(files) < 3:
+        raise SystemExit("帧数太少")
+
+    out_w = a.width
+    out_h = a.height or int(round(out_w * 9 / 16))
+    out_h = out_h // 2 * 2
+
+    print(f"源目录 {src}\n帧数 {len(files)}  目标 {out_w}x{out_h} @ {a.fps}fps")
+
+    print("阶段1/4 配准 ...", flush=True)
+    shifts, orig_w, orig_h, samples = measure(files, a.roi, collect_samples=not a.no_lock)
+    dxs, dys = shifts[:, 0], shifts[:, 1]
+    print(f"  位移 dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}] (原始像素)")
+
+    # 画幅：抠掉最大位移 + 边距，保持 16:9
+    max_sx = max(abs(dxs.min()), abs(dxs.max())) + MARGIN
+    max_sy = max(abs(dys.min()), abs(dys.max())) + MARGIN
+    avail_w = orig_w - 2 * max_sx
+    avail_h = orig_h - 2 * max_sy
+    if avail_w / avail_h > 16 / 9:
+        crop_h = avail_h
+        crop_w = crop_h * 16 / 9
+    else:
+        crop_w = avail_w
+        crop_h = crop_w * 9 / 16
+    crop_w, crop_h = int(crop_w) // 2 * 2, int(crop_h) // 2 * 2
+    x0, y0 = (orig_w - crop_w) // 2, (orig_h - crop_h) // 2
+    sx, sy = crop_w / out_w, crop_h / out_h
+    print(f"阶段2/4 裁切 {crop_w}x{crop_h} at ({x0},{y0}) -> {out_w}x{out_h}")
+
+    # 山体掩膜
+    if a.no_lock:
+        alpha = None
+    else:
+        med, skyline, alpha_small = build_mask(samples)
+        alpha = cv2.resize(alpha_small, (out_w, out_h), interpolation=cv2.INTER_LINEAR)[:, :, None]
+        cv2.imwrite(str(outdir / "median-reference.jpg"), med, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        cv2.imwrite(str(outdir / "mountain-mask.png"), (alpha * 255).astype(np.uint8))
+        prev = med.copy()
+        for x in range(prev.shape[1]):
+            cv2.circle(prev, (x, int(skyline[x])), 1, (0, 255, 0), -1)
+        cv2.imwrite(str(outdir / "skyline-preview.jpg"), prev, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        print(f"  掩膜覆盖 {100*alpha.mean():.1f}%（山体锁帧区域）")
+
+    # 编码器
+    ff = ffmpeg_exe(a.ffmpeg)
+    master = outdir / f"master-{out_w}x{out_h}-{int(a.fps)}p.mp4"
+    common_out = ["-c:v", "libx264", "-preset", a.preset,
+                  "-profile:v", "high10", "-level", str(a.level),
+                  "-pix_fmt", "yuv420p10le",
+                  "-b:v", a.bitrate, "-maxrate", a.bitrate, "-bufsize", "240M",
+                  "-g", str(int(a.fps) * 2),
+                  "-color_primaries", "bt709", "-color_trc", "bt709",
+                  "-colorspace", "bt709", "-color_range", "tv",
+                  "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+                  "-movflags", "+faststart", str(master)]
+    vf_in = "scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p10le"
+    p_master = subprocess.Popen([ff, "-y", "-v", "error",
+                                 "-f", "rawvideo", "-pix_fmt", "bgr24",
+                                 "-s", f"{out_w}x{out_h}", "-r", str(a.fps), "-i", "-",
+                                 "-vf", vf_in] + common_out,
+                                stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    p_cmp = None
+    if not a.no_compare:
+        cw, ch = 1920, 1080
+        cmp_path = outdir / "compare-1080p.mp4"
+        p_cmp = subprocess.Popen([ff, "-y", "-v", "error",
+                                  "-f", "rawvideo", "-pix_fmt", "bgr24",
+                                  "-s", f"{cw}x{ch*2+6}", "-r", str(a.fps), "-i", "-",
+                                  "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                                  "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
+                                  "-color_trc", "bt709", "-colorspace", "bt709",
+                                  "-movflags", "+faststart", str(cmp_path)],
+                                 stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        f_big, f_small = _font(30), _font(22)
+
+    print("阶段3/4 对齐 + 锁帧 + 编码 ...", flush=True)
+    half = 0 if a.no_lock else a.win // 2
+    q = deque()
+    acc = None
+    nxt = 0
+
+    def render(k):
+        full = imread_any(files[k])
+        if full.shape[0] != orig_h or full.shape[1] != orig_w:
+            raise SystemExit(f"第 {k} 帧尺寸与首帧不一致")
+        M = np.array([[sx, 0, x0 + shifts[k][0]],
+                      [0, sy, y0 + shifts[k][1]]], np.float64)
+        aligned = cv2.warpAffine(full, M, (out_w, out_h),
+                                 flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                 borderMode=cv2.BORDER_REFLECT_101)
+        panel = None
+        if p_cmp is not None:
+            raw = full[y0:y0 + crop_h, x0:x0 + crop_w]
+            panel = cv2.resize(raw, (1920, 1080), interpolation=cv2.INTER_AREA)
+        return aligned, panel
+
+    def pull(k):
+        nonlocal nxt, acc
+        k = min(k, len(files) - 1)
+        while nxt <= k:
+            f4k, pan = render(nxt)
+            q.append((f4k, pan))
+            acc = f4k.astype(np.uint16) if acc is None else acc + f4k
+            nxt += 1
+
+    for i in range(len(files)):
+        pull(i + half)
+        cnt = len(q)
+        center = q[i - (nxt - cnt)][0]
+        if alpha is None:
+            out = center
+        else:
+            mean = acc.astype(np.float32) / cnt
+            out = np.clip(center.astype(np.float32) * (1 - alpha) + mean * alpha, 0, 255).astype(np.uint8)
+        try:
+            p_master.stdin.write(out.tobytes())
+        except BrokenPipeError:
+            break
+
+        if p_cmp is not None:
+            raw_panel = q[i - (nxt - cnt)][1]
+            bot = cv2.resize(out, (1920, 1080), interpolation=cv2.INTER_AREA)
+            top = tag_panel(raw_panel.copy(), "原始素材", f"frame {i+1} · 未做任何稳定", f_big, f_small)
+            bot = tag_panel(bot, "处理版", f"frame {i+1} · 对齐 + 山体锁定", f_big, f_small)
+            stack = np.vstack([top, np.full((6, 1920, 3), 16, np.uint8), bot])
+            try:
+                p_cmp.stdin.write(stack.tobytes())
+            except BrokenPipeError:
+                pass
+
+        while q and (nxt - len(q)) < (i + 1 - half):
+            old = q.popleft()
+            acc = acc - old[0].astype(np.uint16)
+
+        if (i + 1) % 30 == 0 or i + 1 == len(files):
+            print(f"  渲染 {i+1}/{len(files)}", flush=True)
+
+    print("阶段4/4 收尾 ...", flush=True)
+    for proc, name in ((p_master, "母版"), (p_cmp, "对比片")):
+        if proc is None:
+            continue
+        proc.stdin.close()
+        err = proc.stderr.read().decode("utf-8", "replace")
+        code = proc.wait()
+        if code != 0:
+            print(err[-2500:])
+            raise SystemExit(f"{name}编码失败 exit={code}")
+
+    np.savetxt(outdir / "shifts.csv", np.c_[np.arange(len(files)), dxs, dys],
+               delimiter=",", header="frame,dx,dy", comments="", fmt=["%d", "%.4f", "%.4f"])
+    report = [
+        f"源目录: {src}",
+        f"帧数: {len(files)}",
+        f"母版: {master.name}  {out_w}x{out_h} @ {a.fps}fps  H.264 High10 / {a.bitrate}",
+        f"裁切: {crop_w}x{crop_h} at ({x0},{y0})   最大补偿 {max_sx:.1f} / {max_sy:.1f} px",
+        f"位移: dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}]",
+        f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}",
+        f"对比片: {'无' if p_cmp is None else 'compare-1080p.mp4'}",
+    ]
+    (outdir / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+    print("\n".join(report))
+    print(f"\n完成，全部输出在 {outdir}")
+
+
+# ---------------------------------------------------------------- probe
+def cmd_probe(a):
+    src = a.source.resolve()
+    files = list_frames(src)
+    if a.limit:
+        files = files[:a.limit]
+    shifts, orig_w, orig_h, _ = measure(files, a.roi, collect_samples=False)
+    dxs, dys = shifts[:, 0], shifts[:, 1]
+    print(f"分辨率 {orig_w}x{orig_h}  帧数 {len(files)}")
+    print(f"dx 范围 [{dxs.min():+.2f},{dxs.max():+.2f}]  dy 范围 [{dys.min():+.2f},{dys.max():+.2f}]")
+    rt = np.diff(dxs)
+    rty = np.diff(dys)
+    print(f"逐帧跳变 std: dx {rt.std():.2f}px  dy {rty.std():.2f}px（原始像素）")
+    drift = np.polyfit(np.arange(len(dys)), dys, 1)[0]
+    print(f"dy 趋势 {drift:+.3f} px/帧（累计 {drift*len(dys):+.1f}px，匀速漂移）")
+    print(f"内点率最低 {min(s[3] for s in shifts):.2f}")
+
+
+# ---------------------------------------------------------------- CLI
+def main():
+    ap = argparse.ArgumentParser(description="延时增稳 / 山体锁定 / 交付编码")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add_common(p):
+        p.add_argument("source", type=Path, help="图片序列目录（只读）")
+        p.add_argument("--limit", type=int, default=0)
+        p.add_argument("--roi", nargs=4, type=float, default=[0.05, 0.40, 0.95, 0.78],
+                       help="配准用 ROI（归一化 x0 y0 x1 y1），必须落在真实地形上")
+
+    r = sub.add_parser("run", help="出母版 + 对比片")
+    add_common(r)
+    r.add_argument("--out", type=Path, required=True)
+    r.add_argument("--width", type=int, default=3840)
+    r.add_argument("--height", type=int, default=2160)
+    r.add_argument("--fps", type=float, default=30)
+    r.add_argument("--bitrate", default="120M")
+    r.add_argument("--level", default="6.2")
+    r.add_argument("--preset", default="medium")
+    r.add_argument("--win", type=int, default=LOCK_WIN)
+    r.add_argument("--no-lock", action="store_true", help="只对齐，不做山体锁帧")
+    r.add_argument("--no-compare", action="store_true", help="不生成对比片")
+    r.add_argument("--ffmpeg", default=None)
+    r.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("probe", help="只测抖动，不渲染")
+    add_common(p)
+    p.set_defaults(func=cmd_probe)
+
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

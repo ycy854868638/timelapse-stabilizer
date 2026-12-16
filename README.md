@@ -31,6 +31,9 @@ python scripts/timelapse.py probe "D:/素材/延时01"
 
 # 只要稳定、不锁山（天空与云全部保留原始运动）
 python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --no-lock
+
+# 山脊窄、下方云海在流动：只锁山脊那条带
+python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --band 0.42 0.50
 ```
 
 ### 关键参数
@@ -44,6 +47,7 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --no-lo
 | `--level` | `6.2` | H.264 level |
 | `--win` | 21 | 山体平均窗口（帧），跳得厉害就加大 |
 | `--no-lock` | 关 | 跳过山体锁帧 |
+| `--band y0 y1` | 无 | 只在该纵向条带（0–1）内锁帧。山脊窄、下方是流动云海时必须用，否则整片云海会被时域平均糊掉 |
 | `--no-compare` | 关 | 不生成对比片 |
 
 ## 输出
@@ -74,4 +78,5 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --no-lo
 - 源是 8bit 进 10bit 容器不会变出更多精度，价值在编码端量化空间，天空渐变更难起色带
 - High 10 显卡硬解不了，靠播放器软解或平台转码
 - 掩膜按天际线切，山脊正上方贴着峰顶的云会被轻微抹平
+- 云海当主体时不能默认锁帧，必须 `--band` 或 `--no-lock`；`--band` 对已压到亚像素级的素材收益很小（实测 200 帧：山脊闪烁 −3.9%、锐度 −1.1%）
 - 不处理亮度闪（云影扫过、曝光跳变）

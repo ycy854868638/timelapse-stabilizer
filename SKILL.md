@@ -37,6 +37,9 @@ python scripts/timelapse.py probe "D:\素材\延时01"
 # 只要稳定、不要锁山（天空和云全部保留原始运动）
 python scripts/timelapse.py run "D:\素材\延时01" --out "D:\交付\x" --no-lock
 
+# 山脊很窄、下方云海还在流动：只锁山脊那条带，云海保持流动
+python scripts/timelapse.py run "D:\素材\延时01" --out "D:\交付\x" --band 0.42 0.50
+
 # 快速验证方向对不对
 python scripts/timelapse.py run "D:\素材\延时01" --out "D:\交付\x" --limit 12
 ```
@@ -52,6 +55,7 @@ python scripts/timelapse.py run "D:\素材\延时01" --out "D:\交付\x" --limit
 | `--level` | `6.2` | H.264 level，照 8KRAW 预设；个别播放器不认可改 `5.2` |
 | `--win` | 21 | 山体平均窗口（帧）。跳得厉害就加大到 31/41，代价是山体细节变软 |
 | `--no-lock` | 关 | 跳过山体锁帧 |
+| `--band y0 y1` | 无 | 只在该纵向条带（0–1）内锁帧。**山脊窄、下方是流动云海时必须用**，否则整片云海会被平均糊掉。先看 `skyline-preview.jpg` 上的黄线确认位置 |
 | `--no-compare` | 关 | 不生成对比片 |
 | `--preset` | `medium` | x264 速度档，追质量改 `slow` |
 
@@ -89,5 +93,7 @@ High 10 是 10bit 档，普通显卡硬解不了（硬解只认 8bit High），�
 
 - **只吃 8bit 图片序列**。RAW 序列要先导出（或改用 raw-timelapse 的 `sequence.py develop` 出 NPY/PNG）
 - 掩膜按天际线切，山脊正上方贴着峰顶的云会被轻微抹平——这是锁死山体的代价
+- 掩膜是按「最上方第一条强边缘以下全算山体」生成的。**云海当主体时（山脊只是一条窄带、下方大片云在流）不能用默认锁帧**，必须加 `--band` 或 `--no-lock`
+- `--band` 对已经压到亚像素级的素材收益很小（实测某 200 帧素材：山脊闪烁 −3.9%、锐度 −1.1%，基本打平）；它真正的用武之地是 seeing 抖动严重的素材
 - 涨落明显（云影扫过、曝光跳变）的素材，本流程不处理亮度闪，需要另做逐帧曝光补偿
 - 内存占用约 21 帧 × 4K × 3B ≈ 520MB（窗口越大越高）

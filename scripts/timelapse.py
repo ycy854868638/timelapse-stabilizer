@@ -137,8 +137,12 @@ def measure(files, roi, collect_samples=True):
 
 
 # ---------------------------------------------------------------- 掩膜
-def build_mask(samples):
-    """时间中值 -> 逐列天际线 -> 羽化 alpha（0..1，数值越低越靠天）。"""
+def build_mask(samples, band=None):
+    """时间中值 -> 逐列天际线 -> 羽化 alpha（0..1，数值越低越靠天）。
+
+    band=(y0, y1) 时只保留该纵向条带：用于山脊很窄、下方云海仍在流动的素材，
+    否则整片云海会被时域平均糊掉。
+    """
     small = np.stack(samples).astype(np.float32)
     med = np.clip(np.median(small, axis=0), 0, 255).astype(np.uint8)
     gray = cv2.cvtColor(med, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -163,7 +167,20 @@ def build_mask(samples):
     m = np.zeros((hs, ws), np.uint8)
     for x in range(ws):
         m[max(0, int(skyline[x]) - 10):, x] = 255
-    alpha = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), 7)
+
+    if band is not None:
+        y0 = max(0, int(band[0] * hs))
+        y1 = min(hs, int(band[1] * hs))
+        if y1 - y0 < 8:
+            raise SystemExit("--band 太窄，至少给 8 行")
+        keep = np.zeros_like(m)
+        keep[y0:y1] = 255
+        m = cv2.bitwise_and(m, keep)
+        sigma = 3.0
+    else:
+        sigma = 7.0
+
+    alpha = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), sigma)
     return med, skyline, alpha
 
 
@@ -233,15 +250,25 @@ def cmd_run(a):
     if a.no_lock:
         alpha = None
     else:
-        med, skyline, alpha_small = build_mask(samples)
-        alpha = cv2.resize(alpha_small, (out_w, out_h), interpolation=cv2.INTER_LINEAR)[:, :, None]
+        med_all, skyline, alpha_all = build_mask(samples, band=a.band)
+        # 掩膜在整帧坐标系里算的，必须按裁切窗口重投影，否则锁帧区域整体偏移
+        k = alpha_all.shape[1] / orig_w
+        cx0, cy0 = int(round(x0 * k)), int(round(y0 * k))
+        cx1, cy1 = cx0 + int(round(crop_w * k)), cy0 + int(round(crop_h * k))
+        med = med_all[cy0:cy1, cx0:cx1]
+        alpha = cv2.resize(alpha_all[cy0:cy1, cx0:cx1], (out_w, out_h),
+                           interpolation=cv2.INTER_LINEAR)[:, :, None]
         cv2.imwrite(str(outdir / "median-reference.jpg"), med, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
         cv2.imwrite(str(outdir / "mountain-mask.png"), (alpha * 255).astype(np.uint8))
-        prev = med.copy()
+        prev = med_all.copy()
         for x in range(prev.shape[1]):
             cv2.circle(prev, (x, int(skyline[x])), 1, (0, 255, 0), -1)
+        if a.band:
+            for yy in (int(a.band[0] * prev.shape[0]), int(a.band[1] * prev.shape[0])):
+                cv2.line(prev, (0, yy), (prev.shape[1] - 1, yy), (0, 200, 255), 2)
         cv2.imwrite(str(outdir / "skyline-preview.jpg"), prev, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-        print(f"  掩膜覆盖 {100*alpha.mean():.1f}%（山体锁帧区域）")
+        mode = f"条带 {a.band[0]:.2f}–{a.band[1]:.2f}" if a.band else "全山体"
+        print(f"  掩膜覆盖 {100*alpha.mean():.1f}%（{mode} 锁帧区域）")
 
     # 编码器
     ff = ffmpeg_exe(a.ffmpeg)
@@ -276,7 +303,7 @@ def cmd_run(a):
                                  stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         f_big, f_small = _font(30), _font(22)
 
-    print("阶段3/4 对齐 + 锁帧 + 编码 ...", flush=True)
+    print(f"阶段3/4 {'对齐' if a.no_lock else '对齐 + 锁帧'} + 编码 ...", flush=True)
     half = 0 if a.no_lock else a.win // 2
     q = deque()
     acc = None
@@ -324,7 +351,8 @@ def cmd_run(a):
             raw_panel = q[i - (nxt - cnt)][1]
             bot = cv2.resize(out, (1920, 1080), interpolation=cv2.INTER_AREA)
             top = tag_panel(raw_panel.copy(), "原始素材", f"frame {i+1} · 未做任何稳定", f_big, f_small)
-            bot = tag_panel(bot, "处理版", f"frame {i+1} · 对齐 + 山体锁定", f_big, f_small)
+            lock_tag = "对齐" if alpha is None else "对齐 + 山体锁定"
+            bot = tag_panel(bot, "处理版", f"frame {i+1} · {lock_tag}", f_big, f_small)
             stack = np.vstack([top, np.full((6, 1920, 3), 16, np.uint8), bot])
             try:
                 p_cmp.stdin.write(stack.tobytes())
@@ -357,7 +385,8 @@ def cmd_run(a):
         f"母版: {master.name}  {out_w}x{out_h} @ {a.fps}fps  H.264 High10 / {a.bitrate}",
         f"裁切: {crop_w}x{crop_h} at ({x0},{y0})   最大补偿 {max_sx:.1f} / {max_sy:.1f} px",
         f"位移: dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}]",
-        f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}",
+        f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
+        + ("" if alpha is None or not a.band else f"（仅条带 y {a.band[0]:.2f}–{a.band[1]:.2f}）"),
         f"对比片: {'无' if p_cmp is None else 'compare-1080p.mp4'}",
     ]
     (outdir / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
@@ -405,6 +434,8 @@ def main():
     r.add_argument("--preset", default="medium")
     r.add_argument("--win", type=int, default=LOCK_WIN)
     r.add_argument("--no-lock", action="store_true", help="只对齐，不做山体锁帧")
+    r.add_argument("--band", nargs=2, type=float, default=None, metavar=("Y0", "Y1"),
+                   help="只在该纵向条带内锁帧（0–1，如 0.42 0.50），用于山脊窄、下方云海在流动的素材")
     r.add_argument("--no-compare", action="store_true", help="不生成对比片")
     r.add_argument("--ffmpeg", default=None)
     r.set_defaults(func=cmd_run)

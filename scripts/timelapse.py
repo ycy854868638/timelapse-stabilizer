@@ -210,6 +210,70 @@ def tag_panel(img, title, sub, f_big, f_small):
     return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
 
 
+# ---------------------------------------------------------------- 去闪
+# 思路搬自 raw-timelapse 的 plan.py：静态地形区逐帧测 log2 亮度，
+# 取高斯低通与原曲线的高频残差并限幅，另加 R/B 漂移分别限幅治白平衡闪。
+def _srgb_to_lin(x):
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def _lin_to_srgb(x):
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(np.clip(x, 0, 1), 1 / 2.4) - 0.055)
+
+
+def measure_flicker(files, shifts, roi, sigma=5.0, limit=0.3, pw=480):
+    """返回 (每帧每通道 EV 校正量, log2 亮度序列, 全局 EV 校正)。
+
+    测量区默认取配准 ROI（真实地形，已排除天空与流动的云），
+    所有帧先按相似变换对齐，保证测的是同一块地。
+    """
+    ys, rgs, bgs = [], [], []
+    for i, p in enumerate(files):
+        img = imread_any(p)
+        h, w = img.shape[:2]
+        if i == 0:
+            k = pw / float(w)
+        ph = int(round(h * k))
+        small = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        if i > 0:
+            th = math.radians(float(shifts[i][2]))
+            sc = float(shifts[i][3])
+            R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]) * sc
+            c = np.array([(w - 1) / 2.0, (h - 1) / 2.0])
+            A = np.eye(3)
+            A[:2, :2] = R
+            A[:2, 2] = c + np.array([shifts[i][0], shifts[i][1]]) - R @ c
+            S, Si = np.diag([k, k, 1.0]), np.diag([1 / k, 1 / k, 1.0])
+            small = cv2.warpAffine(small, (S @ A @ Si)[:2], (pw, ph),
+                                   flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                   borderMode=cv2.BORDER_REPLICATE)
+        lin = _srgb_to_lin(small)
+        y0, y1 = int(roi[1] * ph), int(roi[3] * ph)
+        x0, x1 = int(roi[0] * pw), int(roi[2] * pw)
+        pat = lin[y0:y1, x0:x1]
+        mn = [float(pat[..., c_].mean()) for c_ in (0, 1, 2)]      # B, G, R
+        Y = mn[0] * 0.0722 + mn[1] * 0.7152 + mn[2] * 0.2126
+        ys.append(math.log2(max(Y, 1e-5)))
+        rgs.append(math.log2(max(mn[2], 1e-5) / max(mn[1], 1e-5)))
+        bgs.append(math.log2(max(mn[0], 1e-5) / max(mn[1], 1e-5)))
+
+    from scipy.ndimage import gaussian_filter1d
+    y, rg, bg = np.array(ys), np.array(rgs), np.array(bgs)
+    ev = np.clip(gaussian_filter1d(y, sigma, mode="nearest") - y, -limit, limit)
+    rb_r = np.clip(0.7 * (gaussian_filter1d(rg, 3.5, mode="nearest") - rg), -0.025, 0.025)
+    rb_b = np.clip(0.7 * (gaussian_filter1d(bg, 3.5, mode="nearest") - bg), -0.025, 0.025)
+    corr = np.stack([ev + rb_r, ev, ev + rb_b], axis=1).astype(np.float32)
+    return corr, y, ev
+
+
+def apply_ev(img, ev3):
+    """在线性空间乘增益再回 sRGB，避免 8bit 直接乘出现色带。ev3 顺序为 R,G,B。"""
+    lin = _srgb_to_lin(img.astype(np.float32) / 255.0)
+    g = (2.0 ** np.asarray(ev3, np.float32)).astype(np.float32)
+    lin *= np.array([g[2], g[1], g[0]], np.float32)          # BGR 排列
+    return np.clip(_lin_to_srgb(lin) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
 # ---------------------------------------------------------------- 主流程
 def cmd_run(a):
     src = a.source.resolve()
@@ -234,6 +298,15 @@ def cmd_run(a):
     shifts, orig_w, orig_h, samples = measure(files, a.roi, collect_samples=not a.no_lock)
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"  位移 dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}] (原始像素)")
+
+    # 去闪：必须在对齐之后、锁帧之前算，否则时域平均会把亮度变化抹成残影
+    corr = None
+    if a.deflicker:
+        print("  测亮度闪 ...", flush=True)
+        corr, yser, evser = measure_flicker(files, shifts, a.roi, a.defl_sigma, a.defl_limit)
+        print(f"  亮度闪 σ {yser.std():.4f} EV -> {(yser + evser).std():.4f} EV"
+              f"   峰值 PEV {yser.max() - yser.min():.4f} -> {(yser + evser).max() - (yser + evser).min():.4f}"
+              f"   最大校正 {np.abs(evser).max():.3f} EV")
 
     # 画幅：抠掉最大位移 + 边距，保持 16:9
     # 旋转与缩放会让画幅四角额外外扩，边距必须跟着加，否则会采样到画面外
@@ -339,6 +412,8 @@ def cmd_run(a):
         aligned = cv2.warpAffine(full, M, (out_w, out_h),
                                  flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                                  borderMode=cv2.BORDER_REFLECT_101)
+        if corr is not None:
+            aligned = apply_ev(aligned, corr[k])
         panel = None
         if p_cmp is not None:
             raw = full[y0:y0 + crop_h, x0:x0 + crop_w]
@@ -411,6 +486,8 @@ def cmd_run(a):
         f"（已按相似变换全量补偿）",
         f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
         + ("" if alpha is None or not a.band else f"（仅条带 y {a.band[0]:.2f}–{a.band[1]:.2f}）"),
+        "去闪: " + ("关闭" if corr is None else
+                   f"开（σ {a.defl_sigma} 帧，限幅 ±{a.defl_limit} EV，最大校正 {np.abs(evser).max():.3f} EV）"),
         f"对比片: {'无' if p_cmp is None else 'compare-1080p.mp4'}",
     ]
     (outdir / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
@@ -437,6 +514,9 @@ def cmd_probe(a):
     print(f"旋转 范围 [{shifts[:,2].min():+.4f},{shifts[:,2].max():+.4f}]°  "
           f"边缘反向错位 ±{0.5*orig_w*abs(np.radians(shifts[:,2])).max():.2f} px")
     print(f"缩放 变化 {100*(shifts[:,3].max()-shifts[:,3].min()):.3f}%")
+    corr, ys, ev = measure_flicker(files, shifts, a.roi)
+    print(f"亮度闪 σ {ys.std():.4f} EV  峰峰 {ys.max()-ys.min():.4f} EV"
+          f"  校正后 σ {(ys+ev).std():.4f} EV  最大校正 {np.abs(ev).max():.3f} EV")
 
 
 # ---------------------------------------------------------------- CLI
@@ -464,6 +544,10 @@ def main():
     r.add_argument("--band", nargs=2, type=float, default=None, metavar=("Y0", "Y1"),
                    help="只在该纵向条带内锁帧（0–1，如 0.42 0.50），用于山脊窄、下方云海在流动的素材")
     r.add_argument("--no-compare", action="store_true", help="不生成对比片")
+    r.add_argument("--deflicker", action="store_true",
+                   help="去亮度闪（静态地形区逐帧测 log2 亮度，高斯高频残差限幅校正，另治 R/B 白平衡漂移）")
+    r.add_argument("--defl-sigma", type=float, default=5.0, help="去闪的高斯核（帧），越大越平滑")
+    r.add_argument("--defl-limit", type=float, default=0.3, help="单帧最大校正量（EV）")
     r.add_argument("--ffmpeg", default=None)
     r.set_defaults(func=cmd_run)
 

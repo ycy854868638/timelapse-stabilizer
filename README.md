@@ -36,6 +36,9 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --no-lo
 
 # 山脊窄、下方云海在流动：只锁山脊那条带
 python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --band 0.42 0.50
+
+# 有亮度闪：先去闪再稳定
+python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --deflicker
 ```
 
 ### 关键参数
@@ -50,6 +53,9 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --band 
 | `--win` | 21 | 山体平均窗口（帧），跳得厉害就加大 |
 | `--no-lock` | 关 | 跳过山体锁帧 |
 | `--band y0 y1` | 无 | 只在该纵向条带（0–1）内锁帧。山脊窄、下方是流动云海时必须用，否则整片云海会被时域平均糊掉 |
+| `--deflicker` | 关 | 去亮度闪：ROI 内逐帧测 log₂ 亮度，高斯高频残差限幅校正，另治 R/B 白平衡漂移，在线性空间乘 2^EV |
+| `--defl-sigma` | 5 | 去闪低通核（帧） |
+| `--defl-limit` | `0.3` | 单帧最大校正（EV） |
 | `--no-compare` | 关 | 不生成对比片 |
 
 ## 输出
@@ -81,4 +87,5 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --band 
 - High 10 显卡硬解不了，靠播放器软解或平台转码
 - 掩膜按天际线切，山脊正上方贴着峰顶的云会被轻微抹平
 - 云海当主体时不能默认锁帧，必须 `--band` 或 `--no-lock`；`--band` 对已压到亚像素级的素材收益很小（实测 200 帧：山脊闪烁 −3.9%、锐度 −1.1%）
-- 不处理亮度闪（云影扫过、曝光跳变）
+- 不处理分区局部退光（日落时山体局部变暗那种），只做全局亮度与 R/B 漂移；分区校正仍需 raw-timelapse 那条线
+- 去闪要开 `--deflicker`，默认不动亮度

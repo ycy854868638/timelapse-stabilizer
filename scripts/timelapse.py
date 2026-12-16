@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 import sys
 from collections import deque
@@ -105,7 +106,7 @@ def measure(files, roi, collect_samples=True):
             pts = cv2.goodFeaturesToTrack(ref, 1400, 0.008, 10, mask=mask, blockSize=7)
             if pts is None or len(pts) < 12:
                 raise SystemExit("ROI 内特征点不足，换个 --roi")
-            shifts.append((0.0, 0.0, len(pts), 1.0))
+            shifts.append((0.0, 0.0, 0.0, 1.0, len(pts), 1.0))
             if collect_samples and i in sample_idx:
                 samples.append(cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA))
             continue
@@ -123,12 +124,16 @@ def measure(files, roi, collect_samples=True):
         cx, cy = (pw - 1) / 2.0, (ph - 1) / 2.0
         dx = (A[0, 2] + A[0, 0] * cx + A[0, 1] * cy - cx) * k
         dy = (A[1, 2] + A[1, 0] * cx + A[1, 1] * cy - cy) * k
-        shifts.append((dx, dy, int((inl.ravel() == 1).sum()), float((inl.ravel() == 1).mean())))
+        # 旋转与缩放单独记：只补平移时它们残留在画面里，表现为两端反向偏移（左右摆动）
+        theta = np.degrees(np.arctan2(A[1, 0], A[0, 0]))
+        scale = float(np.hypot(A[0, 0], A[0, 1]))
+        shifts.append((dx, dy, theta, scale,
+                       int((inl.ravel() == 1).sum()), float((inl.ravel() == 1).mean())))
 
         if collect_samples and i in sample_idx:
-            M = np.array([[1, 0, -dx / k], [0, 1, -dy / k]], np.float64)
             samples.append(cv2.warpAffine(cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA),
-                                          M, (pw, ph), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                          A.astype(np.float64), (pw, ph),
+                                          flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                           borderMode=cv2.BORDER_REPLICATE))
         if (i + 1) % 60 == 0 or i + 1 == len(files):
             print(f"  配准 {i+1}/{len(files)}", flush=True)
@@ -231,8 +236,12 @@ def cmd_run(a):
     print(f"  位移 dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}] (原始像素)")
 
     # 画幅：抠掉最大位移 + 边距，保持 16:9
-    max_sx = max(abs(dxs.min()), abs(dxs.max())) + MARGIN
-    max_sy = max(abs(dys.min()), abs(dys.max())) + MARGIN
+    # 旋转与缩放会让画幅四角额外外扩，边距必须跟着加，否则会采样到画面外
+    thetas, scales = shifts[:, 2], shifts[:, 3]
+    rot_extra = 0.5 * math.hypot(orig_w, orig_h) * abs(np.radians(thetas)).max()
+    scale_extra = 0.5 * max(orig_w, orig_h) * max(0.0, scales.max() - 1.0, 1.0 - scales.min())
+    max_sx = max(abs(dxs.min()), abs(dxs.max())) + MARGIN + rot_extra + scale_extra
+    max_sy = max(abs(dys.min()), abs(dys.max())) + MARGIN + rot_extra + scale_extra
     avail_w = orig_w - 2 * max_sx
     avail_h = orig_h - 2 * max_sy
     if avail_w / avail_h > 16 / 9:
@@ -309,12 +318,24 @@ def cmd_run(a):
     acc = None
     nxt = 0
 
+    ctr = np.array([(orig_w - 1) / 2.0, (orig_h - 1) / 2.0])
+    Scrop = np.array([[sx, 0, x0], [0, sy, y0], [0, 0, 1]], np.float64)
+
+    def frame_matrix(i):
+        """输出像素 -> 第 i 帧源像素的完整相似变换（旋转 + 缩放 + 平移）。"""
+        th = np.radians(float(shifts[i][2]))
+        sc = float(shifts[i][3])
+        R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) * sc
+        A = np.eye(3)
+        A[:2, :2] = R
+        A[:2, 2] = ctr + np.array([shifts[i][0], shifts[i][1]]) - R @ ctr
+        return (A @ Scrop)[:2]
+
     def render(k):
         full = imread_any(files[k])
         if full.shape[0] != orig_h or full.shape[1] != orig_w:
             raise SystemExit(f"第 {k} 帧尺寸与首帧不一致")
-        M = np.array([[sx, 0, x0 + shifts[k][0]],
-                      [0, sy, y0 + shifts[k][1]]], np.float64)
+        M = frame_matrix(k)
         aligned = cv2.warpAffine(full, M, (out_w, out_h),
                                  flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                                  borderMode=cv2.BORDER_REFLECT_101)
@@ -377,14 +398,17 @@ def cmd_run(a):
             print(err[-2500:])
             raise SystemExit(f"{name}编码失败 exit={code}")
 
-    np.savetxt(outdir / "shifts.csv", np.c_[np.arange(len(files)), dxs, dys],
-               delimiter=",", header="frame,dx,dy", comments="", fmt=["%d", "%.4f", "%.4f"])
+    np.savetxt(outdir / "shifts.csv", np.c_[np.arange(len(files)), dxs, dys, thetas, scales],
+               delimiter=",", header="frame,dx,dy,theta_deg,scale", comments="",
+               fmt=["%d", "%.4f", "%.4f", "%.5f", "%.7f"])
     report = [
         f"源目录: {src}",
         f"帧数: {len(files)}",
         f"母版: {master.name}  {out_w}x{out_h} @ {a.fps}fps  H.264 High10 / {a.bitrate}",
         f"裁切: {crop_w}x{crop_h} at ({x0},{y0})   最大补偿 {max_sx:.1f} / {max_sy:.1f} px",
         f"位移: dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}]",
+        f"旋转: [{thetas.min():+.4f},{thetas.max():+.4f}]°   缩放 [{scales.min():.6f},{scales.max():.6f}]"
+        f"（已按相似变换全量补偿）",
         f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
         + ("" if alpha is None or not a.band else f"（仅条带 y {a.band[0]:.2f}–{a.band[1]:.2f}）"),
         f"对比片: {'无' if p_cmp is None else 'compare-1080p.mp4'}",
@@ -409,7 +433,10 @@ def cmd_probe(a):
     print(f"逐帧跳变 std: dx {rt.std():.2f}px  dy {rty.std():.2f}px（原始像素）")
     drift = np.polyfit(np.arange(len(dys)), dys, 1)[0]
     print(f"dy 趋势 {drift:+.3f} px/帧（累计 {drift*len(dys):+.1f}px，匀速漂移）")
-    print(f"内点率最低 {min(s[3] for s in shifts):.2f}")
+    print(f"内点率最低 {min(s[5] for s in shifts):.2f}")
+    print(f"旋转 范围 [{shifts[:,2].min():+.4f},{shifts[:,2].max():+.4f}]°  "
+          f"边缘反向错位 ±{0.5*orig_w*abs(np.radians(shifts[:,2])).max():.2f} px")
+    print(f"缩放 变化 {100*(shifts[:,3].max()-shifts[:,3].min()):.3f}%")
 
 
 # ---------------------------------------------------------------- CLI

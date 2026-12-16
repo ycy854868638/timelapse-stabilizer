@@ -210,6 +210,125 @@ def tag_panel(img, title, sub, f_big, f_small):
     return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
 
 
+# ---------------------------------------------------------------- 移动延时：链式配准 + 轨迹平滑
+# 航拍不能用首帧当基准：相机一直在动，首帧的特征点几十帧后就出画了。
+# 这里改成相邻帧之间追、变换累乘，再把整条轨迹低通，只去掉高频抖动，保留飞行本身。
+def _params_from_T(T, k, orig_w, orig_h):
+    S = np.diag([k, k, 1.0])
+    A = S @ T @ np.linalg.inv(S)
+    th = math.atan2(A[1, 0], A[0, 0])
+    s = float(np.hypot(A[0, 0], A[1, 0]))
+    cx, cy = (orig_w - 1) / 2.0, (orig_h - 1) / 2.0
+    dx = A[0, 0] * cx + A[0, 1] * cy + A[0, 2] - cx
+    dy = A[1, 0] * cx + A[1, 1] * cy + A[1, 2] - cy
+    return float(dx), float(dy), float(np.degrees(th)), s
+
+
+def _A_of(params, orig_w, orig_h):
+    th = math.radians(float(params[2]))
+    sc = float(params[3])
+    R = np.array([[math.cos(th), -math.sin(th)],
+                  [math.sin(th), math.cos(th)]], np.float64) * sc
+    c = np.array([(orig_w - 1) / 2.0, (orig_h - 1) / 2.0])
+    A = np.eye(3)
+    A[:2, :2] = R
+    A[:2, 2] = c + np.array([params[0], params[1]]) - R @ c
+    return A
+
+
+def measure_chain(files, roi, redetect=30):
+    """帧间链式配准，累积出「首帧坐标 -> 第 k 帧坐标」的相似变换参数。"""
+    prev = None
+    pts = mask = None
+    T = np.eye(3)
+    k = 1.0
+    orig_w = orig_h = 0
+    out = []
+    for i, p in enumerate(files):
+        full = imread_any(p)
+        if prev is None:
+            orig_h, orig_w = full.shape[:2]
+            k = orig_w / PROXY_W
+            ph = int(round(orig_h / k))
+            g = bandpass(cv2.resize(cv2.cvtColor(full, cv2.COLOR_BGR2GRAY),
+                                    (PROXY_W, ph), interpolation=cv2.INTER_AREA))
+            mask = np.zeros_like(g)
+            mask[int(roi[1] * ph):int(roi[3] * ph), int(roi[0] * PROXY_W):int(roi[2] * PROXY_W)] = 255
+            pts = cv2.goodFeaturesToTrack(g, 1400, 0.008, 10, mask=mask, blockSize=7)
+            if pts is None or len(pts) < 12:
+                raise SystemExit("ROI 内特征点不足，换个 --roi")
+            out.append((0.0, 0.0, 0.0, 1.0, len(pts), 1.0))
+            prev = g
+            continue
+
+        g = bandpass(cv2.resize(cv2.cvtColor(full, cv2.COLOR_BGR2GRAY),
+                                (PROXY_W, prev.shape[0]), interpolation=cv2.INTER_AREA))
+        q, st, err = cv2.calcOpticalFlowPyrLK(prev, g, pts, None, winSize=(31, 31), maxLevel=3)
+        good = (st.ravel() == 1) & (err.ravel() < 18)
+        aa, bb = pts.reshape(-1, 2)[good], q.reshape(-1, 2)[good]
+        ratio = 0.0
+        if len(aa) >= 12:
+            Ap, inl = cv2.estimateAffinePartial2D(aa, bb, method=cv2.RANSAC,
+                                                  ransacReprojThreshold=0.8, confidence=0.999)
+            if Ap is not None:
+                T = np.vstack([Ap, [0, 0, 1]]) @ T
+                ratio = float((inl.ravel() == 1).mean())
+        dx, dy, th, s = _params_from_T(T, k, orig_w, orig_h)
+        out.append((dx, dy, th, s, len(aa), ratio))
+        if ratio < 0.35:
+            print(f"  第 {i+1} 帧跟踪内点率 {ratio:.2f}，重提特征", flush=True)
+        if i % redetect == 0 or ratio < 0.35:
+            fresh = cv2.goodFeaturesToTrack(g, 1400, 0.008, 10, mask=mask, blockSize=7)
+            if fresh is not None and len(fresh) >= 12:
+                pts = fresh
+        prev = g
+        if (i + 1) % 60 == 0 or i + 1 == len(files):
+            print(f"  链式配准 {i+1}/{len(files)}", flush=True)
+    return np.array(out), orig_w, orig_h
+
+
+def smooth_path(shifts, sigma):
+    from scipy.ndimage import gaussian_filter1d
+    out = shifts.copy()
+    for c in range(4):
+        out[:, c] = gaussian_filter1d(shifts[:, c].astype(np.float64), max(1.0, sigma), mode="nearest")
+    return out
+
+
+def fit_crop(orig_w, orig_h, Clist, out_w, out_h, margin=8):
+    """二分出最大的裁切窗口，使每一帧的采样窗都落在原画面内。"""
+    aspect = out_w / out_h
+    lo, hi, best = 0.20, 1.0, None
+    for _ in range(24):
+        mid = (lo + hi) / 2.0
+        cw = int(orig_w * mid) // 2 * 2
+        ch = int(cw / aspect) // 2 * 2
+        if ch > orig_h:
+            hi = mid
+            continue
+        x0, y0 = (orig_w - cw) // 2, (orig_h - ch) // 2
+        corners = np.array([[x0, y0, 1], [x0 + cw, y0, 1],
+                            [x0, y0 + ch, 1], [x0 + cw, y0 + ch, 1]], np.float64).T
+        ok = True
+        for C in Clist:
+            p = (C @ corners)[:2]
+            if (p[0].min() < margin or p[1].min() < margin
+                    or p[0].max() > orig_w - margin or p[1].max() > orig_h - margin):
+                ok = False
+                break
+        if ok:
+            lo, best = mid, (cw, ch, x0, y0)
+        else:
+            hi = mid
+    if best is None:
+        raise SystemExit("轨迹偏移过大，画面无法容纳；减小 --smooth 或缩短序列")
+    if best[0] < out_w or best[1] < out_h:
+        raise SystemExit(f"平滑后可用画幅只有 {best[0]}x{best[1]}，不够 {out_w}x{out_h}；"
+                         f"减小 --smooth 或降低输出分辨率")
+    return best
+
+
+
 # ---------------------------------------------------------------- 去闪
 # 思路搬自 raw-timelapse 的 plan.py：静态地形区逐帧测 log2 亮度，
 # 取高斯低通与原曲线的高频残差并限幅，另加 R/B 漂移分别限幅治白平衡闪。
@@ -295,7 +414,15 @@ def cmd_run(a):
     print(f"源目录 {src}\n帧数 {len(files)}  目标 {out_w}x{out_h} @ {a.fps}fps")
 
     print("阶段1/4 配准 ...", flush=True)
-    shifts, orig_w, orig_h, samples = measure(files, a.roi, collect_samples=not a.no_lock)
+    moving = a.mode == "moving"
+    if moving:
+        shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect)
+        samples = []
+        if not a.no_lock:
+            print("  移动延时不做山体锁帧（构图在变，静态天际线掩膜无意义），已自动关闭")
+        a.no_lock = True
+    else:
+        shifts, orig_w, orig_h, samples = measure(files, a.roi, collect_samples=not a.no_lock)
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"  位移 dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}] (原始像素)")
 
@@ -308,23 +435,39 @@ def cmd_run(a):
               f"   峰值 PEV {yser.max() - yser.min():.4f} -> {(yser + evser).max() - (yser + evser).min():.4f}"
               f"   最大校正 {np.abs(evser).max():.3f} EV")
 
-    # 画幅：抠掉最大位移 + 边距，保持 16:9
-    # 旋转与缩放会让画幅四角额外外扩，边距必须跟着加，否则会采样到画面外
+    # 画幅
     thetas, scales = shifts[:, 2], shifts[:, 3]
-    rot_extra = 0.5 * math.hypot(orig_w, orig_h) * abs(np.radians(thetas)).max()
-    scale_extra = 0.5 * max(orig_w, orig_h) * max(0.0, scales.max() - 1.0, 1.0 - scales.min())
-    max_sx = max(abs(dxs.min()), abs(dxs.max())) + MARGIN + rot_extra + scale_extra
-    max_sy = max(abs(dys.min()), abs(dys.max())) + MARGIN + rot_extra + scale_extra
-    avail_w = orig_w - 2 * max_sx
-    avail_h = orig_h - 2 * max_sy
-    if avail_w / avail_h > 16 / 9:
-        crop_h = avail_h
-        crop_w = crop_h * 16 / 9
+    Clist = None
+    if moving:
+        # 移动延时：真正的「修正量」是原始轨迹与平滑轨迹之差，裁切要按这个差来留
+        sm = smooth_path(shifts, a.smooth)
+        A_raw = [_A_of(shifts[i], orig_w, orig_h) for i in range(len(files))]
+        A_sm = [_A_of(sm[i], orig_w, orig_h) for i in range(len(files))]
+        Clist = [A_raw[i] @ np.linalg.inv(A_sm[i]) for i in range(len(files))]
+        cx_, cy_ = (orig_w - 1) / 2.0, (orig_h - 1) / 2.0
+        cdx = np.array([C[0, 0] * cx_ + C[0, 1] * cy_ + C[0, 2] - cx_ for C in Clist])
+        cdy = np.array([C[1, 0] * cx_ + C[1, 1] * cy_ + C[1, 2] - cy_ for C in Clist])
+        max_sx, max_sy = float(np.abs(cdx).max()), float(np.abs(cdy).max())
+        print(f"  轨迹平滑 窗口 {a.smooth} 帧   修正 dx [{cdx.min():+.1f},{cdx.max():+.1f}]"
+              f" dy [{cdy.min():+.1f},{cdy.max():+.1f}] px")
+        crop_w, crop_h, x0, y0 = fit_crop(orig_w, orig_h, Clist, out_w, out_h)
     else:
-        crop_w = avail_w
-        crop_h = crop_w * 9 / 16
-    crop_w, crop_h = int(crop_w) // 2 * 2, int(crop_h) // 2 * 2
-    x0, y0 = (orig_w - crop_w) // 2, (orig_h - crop_h) // 2
+        # 固定延时：抠掉最大位移 + 边距，保持 16:9
+        # 旋转与缩放会让画幅四角额外外扩，边距必须跟着加，否则会采样到画面外
+        rot_extra = 0.5 * math.hypot(orig_w, orig_h) * abs(np.radians(thetas)).max()
+        scale_extra = 0.5 * max(orig_w, orig_h) * max(0.0, scales.max() - 1.0, 1.0 - scales.min())
+        max_sx = max(abs(dxs.min()), abs(dxs.max())) + MARGIN + rot_extra + scale_extra
+        max_sy = max(abs(dys.min()), abs(dys.max())) + MARGIN + rot_extra + scale_extra
+        avail_w = orig_w - 2 * max_sx
+        avail_h = orig_h - 2 * max_sy
+        if avail_w / avail_h > 16 / 9:
+            crop_h = avail_h
+            crop_w = crop_h * 16 / 9
+        else:
+            crop_w = avail_w
+            crop_h = crop_w * 9 / 16
+        crop_w, crop_h = int(crop_w) // 2 * 2, int(crop_h) // 2 * 2
+        x0, y0 = (orig_w - crop_w) // 2, (orig_h - crop_h) // 2
     sx, sy = crop_w / out_w, crop_h / out_h
     print(f"阶段2/4 裁切 {crop_w}x{crop_h} at ({x0},{y0}) -> {out_w}x{out_h}")
 
@@ -393,6 +536,7 @@ def cmd_run(a):
 
     ctr = np.array([(orig_w - 1) / 2.0, (orig_h - 1) / 2.0])
     Scrop = np.array([[sx, 0, x0], [0, sy, y0], [0, 0, 1]], np.float64)
+    mats = None if Clist is None else [(C @ Scrop)[:2] for C in Clist]
 
     def frame_matrix(i):
         """输出像素 -> 第 i 帧源像素的完整相似变换（旋转 + 缩放 + 平移）。"""
@@ -408,7 +552,7 @@ def cmd_run(a):
         full = imread_any(files[k])
         if full.shape[0] != orig_h or full.shape[1] != orig_w:
             raise SystemExit(f"第 {k} 帧尺寸与首帧不一致")
-        M = frame_matrix(k)
+        M = mats[k] if mats is not None else frame_matrix(k)
         aligned = cv2.warpAffine(full, M, (out_w, out_h),
                                  flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                                  borderMode=cv2.BORDER_REFLECT_101)
@@ -482,6 +626,7 @@ def cmd_run(a):
         f"母版: {master.name}  {out_w}x{out_h} @ {a.fps}fps  H.264 High10 / {a.bitrate}",
         f"裁切: {crop_w}x{crop_h} at ({x0},{y0})   最大补偿 {max_sx:.1f} / {max_sy:.1f} px",
         f"位移: dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}]",
+        "模式: " + (f"移动延时（链式配准 + 轨迹平滑 {a.smooth} 帧）" if moving else "固定延时（锚定首帧）"),
         f"旋转: [{thetas.min():+.4f},{thetas.max():+.4f}]°   缩放 [{scales.min():.6f},{scales.max():.6f}]"
         f"（已按相似变换全量补偿）",
         f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
@@ -501,7 +646,11 @@ def cmd_probe(a):
     files = list_frames(src)
     if a.limit:
         files = files[:a.limit]
-    shifts, orig_w, orig_h, _ = measure(files, a.roi, collect_samples=False)
+    if a.mode == "moving":
+        print("移动延时模式：链式配准，不做首帧锚定", flush=True)
+        shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect)
+    else:
+        shifts, orig_w, orig_h, _ = measure(files, a.roi, collect_samples=False)
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"分辨率 {orig_w}x{orig_h}  帧数 {len(files)}")
     print(f"dx 范围 [{dxs.min():+.2f},{dxs.max():+.2f}]  dy 范围 [{dys.min():+.2f},{dys.max():+.2f}]")
@@ -514,6 +663,21 @@ def cmd_probe(a):
     print(f"旋转 范围 [{shifts[:,2].min():+.4f},{shifts[:,2].max():+.4f}]°  "
           f"边缘反向错位 ±{0.5*orig_w*abs(np.radians(shifts[:,2])).max():.2f} px")
     print(f"缩放 变化 {100*(shifts[:,3].max()-shifts[:,3].min()):.3f}%")
+    if a.mode == "moving":
+        sm = smooth_path(shifts, a.smooth)
+        A_raw = [_A_of(shifts[i], orig_w, orig_h) for i in range(len(files))]
+        A_sm = [_A_of(sm[i], orig_w, orig_h) for i in range(len(files))]
+        Clist = [A_raw[i] @ np.linalg.inv(A_sm[i]) for i in range(len(files))]
+        cx_, cy_ = (orig_w - 1) / 2.0, (orig_h - 1) / 2.0
+        cdx = np.array([C[0, 0] * cx_ + C[0, 1] * cy_ + C[0, 2] - cx_ for C in Clist])
+        cdy = np.array([C[1, 0] * cx_ + C[1, 1] * cy_ + C[1, 2] - cy_ for C in Clist])
+        print(f"轨迹平滑 {a.smooth} 帧  需修正 dx [{cdx.min():+.1f},{cdx.max():+.1f}]"
+              f"  dy [{cdy.min():+.1f},{cdy.max():+.1f}] px")
+        try:
+            cw, ch, x0, y0 = fit_crop(orig_w, orig_h, Clist, 3840, 2160)
+            print(f"4K 可用裁切 {cw}x{ch} at ({x0},{y0})  占原画幅 {100*cw/orig_w:.1f}%")
+        except SystemExit as e:
+            print(f"4K 不可行：{e}")
     corr, ys, ev = measure_flicker(files, shifts, a.roi)
     print(f"亮度闪 σ {ys.std():.4f} EV  峰峰 {ys.max()-ys.min():.4f} EV"
           f"  校正后 σ {(ys+ev).std():.4f} EV  最大校正 {np.abs(ev).max():.3f} EV")
@@ -529,6 +693,12 @@ def main():
         p.add_argument("--limit", type=int, default=0)
         p.add_argument("--roi", nargs=4, type=float, default=[0.05, 0.40, 0.95, 0.78],
                        help="配准用 ROI（归一化 x0 y0 x1 y1），必须落在真实地形上")
+        p.add_argument("--mode", choices=("static", "moving"), default="static",
+                       help="static=固定延时（锚定首帧，可锁山）；moving=移动/航拍延时（链式配准 + 轨迹平滑）")
+        p.add_argument("--smooth", type=float, default=15.0,
+                       help="moving 模式轨迹低通窗口（帧），越大越稳但越吃画幅")
+        p.add_argument("--redetect", type=int, default=30,
+                       help="moving 模式每隔多少帧重提特征（抑制累积漂移）")
 
     r = sub.add_parser("run", help="出母版 + 对比片")
     add_common(r)

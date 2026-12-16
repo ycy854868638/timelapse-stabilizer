@@ -4,6 +4,19 @@
 
 针对的问题：延时素材整体在缓慢漂移，山峰在画面里「呼吸」或跳动；Premiere 的变形稳定器（Warp Stabilizer）稳定之后整体稳了，山峰还在跳。
 
+## 两套模式
+
+| | `static`（默认） | `moving` |
+|---|---|---|
+| 相机 | 三脚架钉死 | 前飞、横移、滑轨、环绕 |
+| 基准 | 锚定首帧 | 逐帧链式配准 + 轨迹低通 |
+| 目标 | 完全静定 | 削掉高频抖动，保留飞行与转向 |
+| 山体锁帧 | 可锁 | 强制关闭（构图一直在变） |
+
+几百帧里位移只有几个到十几个像素 → `static`；几百像素的单调位移 → `moving`。用 `probe` 看 `dx/dy 范围` 判断。
+
+**用之前先问用户是哪种延时**（三脚架固定 / 航拍移动），别猜：模式选反了，固定延时会被拆掉静定，移动延时会被锚死在原地。
+
 ## 为什么它比变形稳定器可靠
 
 | | 变形稳定器 | 本流程 |
@@ -25,11 +38,15 @@ pip install numpy opencv-python pillow imageio-ffmpeg scipy
 ## 用法
 
 ```bash
-# 完整流程：4K30 母版 + 1080p 对比片
+# 固定延时：4K30 母版 + 1080p 对比片
 python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/延时01"
+
+# 移动/航拍延时：链式配准 + 轨迹平滑
+python scripts/timelapse.py run "D:/素材/航拍01" --out "D:/交付/航拍01" --mode moving --smooth 15
 
 # 只看抖动，不渲染（几秒出结果）
 python scripts/timelapse.py probe "D:/素材/延时01"
+python scripts/timelapse.py probe "D:/素材/航拍01" --mode moving
 
 # 只要稳定、不锁山（天空与云全部保留原始运动）
 python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --no-lock
@@ -45,7 +62,10 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--roi x0 y0 x1 y1` | `0.05 0.40 0.95 0.78` | **最重要**。配准区，归一化坐标，必须落在真实地形上、把天空排除在外 |
+| `--roi x0 y0 x1 y1` | `0.05 0.40 0.95 0.78` | **最重要**。配准区，归一化坐标，必须落在真实地形上、把天空排除在外。moving 要避开画面边缘 |
+| `--mode` | `static` | `static` 固定延时；`moving` 移动/航拍延时 |
+| `--smooth` | 15 | 仅 moving：轨迹低通窗口（帧），越大越稳越吃画幅 |
+| `--redetect` | 30 | 仅 moving：每隔多少帧重提特征，抑制累积漂移 |
 | `--width` / `--height` | 3840 / 2160 | 输出分辨率 |
 | `--fps` | 30 | 成片帧率 |
 | `--bitrate` | `120M` | 母版码率 |
@@ -89,3 +109,5 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 - 云海当主体时不能默认锁帧，必须 `--band` 或 `--no-lock`；`--band` 对已压到亚像素级的素材收益很小（实测 200 帧：山脊闪烁 −3.9%、锐度 −1.1%）
 - 不处理分区局部退光（日落时山体局部变暗那种），只做全局亮度与 R/B 漂移；分区校正仍需 raw-timelapse 那条线
 - 去闪要开 `--deflicker`，默认不动亮度
+- moving 模式不做山体锁帧，山脊自身的 seeing 抖动压不到亚像素；`--smooth` 会吃画幅（合成测试里平滑后只剩 3750×2108，出不了 4K），脚本会直接报可用尺寸
+- moving 模式序列首尾有轻微软起软收；滚动快门错位与前飞视差相似变换修不掉

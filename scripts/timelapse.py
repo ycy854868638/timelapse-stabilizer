@@ -5,8 +5,8 @@
   probe    只看素材的抖动与亮度，不渲染
 
 设计要点
-  1. 配准只在山体 ROI 内提特征，云不参与运动估计，山脊不会被网格变形扭曲
-  2. 只用平移分量（旋转/缩放已在实测中证明可忽略），单次重采样到输出分辨率
+  1. 固定模式与 grid 在 ROI 内取样，ECC 使用全画幅
+  2. 保留平移、旋转和缩放，以相似变换对齐画面
   3. 天际线掩膜内做时域平均锁死山体，天空逐帧保留，云的流动不丢
   4. 母版编码参数照 8KRAW H264 10bit SDR.epr：MP4 / avc1 / STD / High 10 / 120Mbps
 
@@ -683,7 +683,7 @@ def monotone_path(scale, min_run=25, smooth=6.0, keep=0.85):
 
 def stabilized_path(shifts, a):
     """算「交付给渲染的那条轨迹」：中值去跳点 → 分轴低通 → 缩放单调化（→ 可选平移匀化）。"""
-    sm = smooth_path(shifts, a.smooth, sigma_rs=getattr(a, "smooth_rs", 0) or None)
+    sm = smooth_path(shifts, a.smooth, median=getattr(a, "median", 5), sigma_rs=getattr(a, "smooth_rs", 0) or None)
     if not getattr(a, "no_scale_monotone", False):
         sm[:, 3], applied = monotone_path(sm[:, 3])
         if applied:
@@ -722,21 +722,21 @@ def smooth_path(shifts, sigma, median=0, sigma_rs=None):
 
     单帧跳点（一两帧的累积位移突然多出几像素）用高斯平不掉——高斯会把这点误差
     摊成前后十几帧的「嗡嗡」晃动，看起来就是用户说的那种抖。中值窗先把它剔掉，
-    再低通就干净了。边界用 reflect：匀速平移在两端不会被抹成「软起软收」。
+    再低通就干净了。边界做局部线性拟合：匀速平移在两端不会被抹成「软起软收」。
 
     旋转和缩放单独用更长的窗口 sigma_rs：
     广角前飞里 1% 的缩放误差在画幅边缘就是 10 px 的位移，而真实的推近速度是平滑的，
     所以这两根轴几乎没有「必须保留的高频」，可以放心压得更狠。实测 400 帧前飞素材：
     缩放残余（边缘位移）σ18 → 5.0 px，σ35 → 3.9 px。平移不一样，压太狠会把运镜抹软。
     """
-    from scipy.ndimage import gaussian_filter1d, median_filter
+    from scipy.ndimage import median_filter
     out = shifts.copy().astype(np.float64)
     if median and median >= 3:
         out = median_filter(out, size=(int(median) | 1, 1), mode="nearest")
     sr = max(1.0, sigma if sigma_rs is None else float(sigma_rs))
     for c in range(4):
         s = max(1.0, sigma) if c < 2 else sr
-        out[:, c] = gaussian_filter1d(out[:, c], s, mode="reflect")
+        out[:, c] = _trend(out[:, c], s)
     return out
 
 
@@ -775,8 +775,8 @@ def fit_crop(orig_w, orig_h, Clist, out_w, out_h, margin=8):
 
 
 # ---------------------------------------------------------------- 去闪
-# 思路搬自 raw-timelapse 的 plan.py：静态地形区逐帧测 log2 亮度，
-# 取高斯低通与原曲线的高频残差并限幅，另加 R/B 漂移分别限幅治白平衡闪。
+
+
 def _srgb_to_lin(x):
     return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
 
@@ -785,93 +785,203 @@ def _lin_to_srgb(x):
     return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(np.clip(x, 0, 1), 1 / 2.4) - 0.055)
 
 
-def _robust_means(pat, mask=None):
-    """分块求通道均值再取中值。整块直接 mean 会被水面反光、车流这类运动内容污染，
-    测出来的「亮度变化」就有一半不是曝光，去闪照着它改就会越改越闪。"""
-    h, w = pat.shape[:2]
-    ty, tx = max(1, h // 6), max(1, w // 6)
-    vals = []
-    for yy in range(0, h - ty + 1, ty):
-        for xx in range(0, w - tx + 1, tx):
-            blk = pat[yy:yy + ty, xx:xx + tx]
-            if mask is not None:
-                m = mask[yy:yy + ty, xx:xx + tx] > 0
-                if m.mean() < 0.98:
-                    continue        # 半真半假的块不要
-            vals.append([float(blk[..., c_].mean()) for c_ in (0, 1, 2)])
-    if not vals:
-        if mask is not None and mask.any():
-            return [float(pat[..., c_][mask > 0].mean()) for c_ in (0, 1, 2)]
-        return [float(pat[..., c_].mean()) for c_ in (0, 1, 2)]
-    return list(np.median(np.array(vals), axis=0))
+def _photo_proxy(path, pw):
+    # JPEG 解码时先缩小，避免把每张全尺寸图读入浮点数组。
+    small = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
+    if small is None:
+        raise RuntimeError(f"无法解码: {path}")
+    h, w = small.shape[:2]
+    bgr = cv2.resize(small, (pw, round(pw*h/w)), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    lin = cv2.LUT(bgr, _srgb_to_lin(np.arange(256, dtype=np.float32)/255))
+    return gray, cv2.GaussianBlur(lin, (0, 0), 3.0)
 
 
-def measure_flicker(files, shifts, roi, sigma=10.0, limit=0.5, pw=720):
-    """返回 (每帧每通道 EV 校正量, log2 亮度序列, 全局 EV 校正)。
+def _matches(prev, curr, points, win=25):
+    opts = dict(winSize=(win, win), maxLevel=3,
+                criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 24, 0.005))
+    q, ok, _ = cv2.calcOpticalFlowPyrLK(prev, curr, points, None, **opts)
+    r, back, _ = cv2.calcOpticalFlowPyrLK(curr, prev, q, None, **opts)
+    valid = (ok.ravel() & back.ravel()).astype(bool)
+    valid &= np.linalg.norm(points-r, axis=1) < 0.65
+    valid &= ((q > 5) & (q < np.array(curr.shape[::-1])-6)).all(axis=1)
+    return points[valid], q[valid]
 
-    所有帧先按相似变换对齐，保证测的是同一块地。
-    对齐后边缘是复制出来的假像素（BORDER_REPLICATE），它会把「画面里还剩多少真内容」
-    伪装成亮度变化，前飞越远越假——所以这里用一张全 1 图同步 warp 出有效区，
-    只统计真实像素。转弯到后半段 ROI 已经飞出画面时，退化成「整帧有效区的中值块均值」，
-    测的仍然是曝光本身。
-    """
-    ys, rgs, bgs = [], [], []
-    for i, p in enumerate(files):
-        img = imread_any(p)
-        h, w = img.shape[:2]
-        if i == 0:
-            k = pw / float(w)
-        ph = int(round(h * k))
-        small = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-        valid = np.ones((ph, pw), np.float32)
-        if i > 0:
-            th = math.radians(float(shifts[i][2]))
-            sc = float(shifts[i][3])
-            R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]) * sc
-            c = np.array([(w - 1) / 2.0, (h - 1) / 2.0])
-            A = np.eye(3)
-            A[:2, :2] = R
-            A[:2, 2] = c + np.array([shifts[i][0], shifts[i][1]]) - R @ c
-            S, Si = np.diag([k, k, 1.0]), np.diag([1 / k, 1 / k, 1.0])
-            M = (S @ A @ Si)[:2]
-            small = cv2.warpAffine(small, M, (pw, ph),
-                                   flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                                   borderMode=cv2.BORDER_REPLICATE)
-            valid = cv2.warpAffine(valid, M, (pw, ph),
-                                   flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
-                                   borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        lin = _srgb_to_lin(small)
-        y0, y1 = int(roi[1] * ph), int(roi[3] * ph)
-        x0, x1 = int(roi[0] * pw), int(roi[2] * pw)
-        v = valid[y0:y1, x0:x1]
-        if v.mean() < 0.5:                     # ROI 已经大半出画，改成整帧真像素
-            pat, msk = lin, (valid > 0.5)
-        else:
-            pat, msk = lin[y0:y1, x0:x1], (v > 0.5)
-        mn = _robust_means(pat, msk)           # B, G, R
-        Y = mn[0] * 0.0722 + mn[1] * 0.7152 + mn[2] * 0.2126
-        ys.append(math.log2(max(Y, 1e-5)))
-        rgs.append(math.log2(max(mn[2], 1e-5) / max(mn[1], 1e-5)))
-        bgs.append(math.log2(max(mn[0], 1e-5) / max(mn[1], 1e-5)))
 
+def _grid(roi, w, h, nx, ny):
+    x0, y0, x1, y1 = roi
+    x = (x0 + (np.arange(nx)+0.5)*(x1-x0)/nx)*(w-1)
+    y = (y0 + (np.arange(ny)+0.5)*(y1-y0)/ny)*(h-1)
+    return np.stack(np.meshgrid(x, y), axis=-1).reshape(-1, 2).astype(np.float32)
+
+
+def _exposure_step(prev, curr, points):
+    # 在同一地物上测相邻帧的光度比。局部光流只用于取样，不变形画面。
+    p, q = _matches(prev[0], curr[0], points, 19)
+    if len(p) < 16:
+        return np.zeros(3)
+    def sample(img, xy):
+        return cv2.remap(img, xy[:, None, :], None, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REFLECT)[:, 0]
+    a, b = sample(prev[1], p), sample(curr[1], q)
+    weights = np.array([0.0722, 0.7152, 0.2126])
+    ya, yb = a @ weights, b @ weights
+    valid = (np.minimum(ya, yb) > 0.009) & (np.maximum(a,b).max(axis=1) < 0.94)
+    if valid.sum() < 16:
+        return np.zeros(3)
+    dy = np.log2(yb[valid] / ya[valid])
+    median = np.median(dy)
+    agree = np.abs(dy-median) < max(0.015, 2.5*np.median(np.abs(dy-median)))
+    dc = np.log2((b[valid][agree]+0.001)/(a[valid][agree]+0.001))
+    db, dg, dr = np.median(dc, axis=0)
+    return np.array([np.median(dy[agree]), dr-dg, db-dg])
+
+
+def _trend(x, sigma):
+    """局部线性回归，首尾也能保留匀速变化。"""
     from scipy.ndimage import gaussian_filter1d
-    y, rg, bg = np.array(ys), np.array(rgs), np.array(bgs)
-    ev = np.clip(gaussian_filter1d(y, sigma, mode="nearest") - y, -limit, limit)
-    rb_r = np.clip(0.7 * (gaussian_filter1d(rg, 8.0, mode="nearest") - rg), -0.02, 0.02)
-    rb_b = np.clip(0.7 * (gaussian_filter1d(bg, 8.0, mode="nearest") - bg), -0.02, 0.02)
-    corr = np.stack([ev + rb_r, ev, ev + rb_b], axis=1).astype(np.float32)
-    return corr, y, ev
+    x = np.asarray(x, dtype=np.float64)
+    if sigma <= 0 or len(x) < 3:
+        return x.copy()
+    t = np.linspace(-1, 1, len(x))
+    def blur(v):
+        return gaussian_filter1d(v, sigma, axis=0, mode="constant")
+    w = blur(np.ones_like(t))
+    m = blur(t)/w
+    var = np.maximum(blur(t*t)/w-m*m, 1e-12)
+    z = np.asarray(x).reshape(len(x), -1)
+    avg = blur(z)/w[:, None]
+    cov = blur(t[:, None]*z)/w[:, None]-m[:, None]*avg
+    return (avg + cov*((t-m)/var)[:, None]).reshape(x.shape)
+
+
+def measure_flicker(files, shifts, roi, sigma=10.0, limit=0.5, pw=720, strength=1.0):
+    """积分邻帧曝光增量，去掉慢趋势，只校正全局一致的短期明暗及色偏。"""
+    prev = _photo_proxy(files[0], pw)
+    points = _grid(roi, pw, len(prev[0]), 36, 20)
+    steps = [np.zeros(3)]
+    for p in files[1:]:
+        curr = _photo_proxy(p, pw)
+        steps.append(_exposure_step(prev, curr, points))
+        prev = curr
+    curve = np.cumsum(steps, axis=0)
+    y = curve[:, 0]
+    ev = np.clip(_trend(y, sigma)-y, -limit, limit)
+    color = curve[:, 1:]
+    rb = np.clip(0.7*(_trend(color, min(8, sigma))-color), -0.02, 0.02)
+    # 色偏补偿对中性灰保持亮度，防止白平衡修正再次引入闪烁。
+    rgb = np.column_stack([rb[:, 0], np.zeros_like(ev), rb[:, 1]])
+    offset = np.log2(np.exp2(rgb) @ np.array([0.2126, 0.7152, 0.0722]))
+    corr = rgb + (ev-offset)[:, None]
+    return (corr*strength).astype(np.float32), y, ev*strength
 
 
 def apply_ev(img, ev3):
-    """在线性空间乘增益再回 sRGB，避免 8bit 直接乘出现色带。ev3 顺序为 R,G,B。"""
-    lin = _srgb_to_lin(img.astype(np.float32) / 255.0)
-    g = (2.0 ** np.asarray(ev3, np.float32)).astype(np.float32)
-    lin *= np.array([g[2], g[1], g[0]], np.float32)          # BGR 排列
-    return np.clip(_lin_to_srgb(lin) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    """对 8 位输入以线性光 LUT 应用 RGB 增益。"""
+    lin = _srgb_to_lin(np.arange(256, dtype=np.float32)/255)
+    g = np.exp2(np.asarray(ev3, np.float32)[::-1])
+    # 不到一个码值的校正也应在局部均值中可见。三个通道共用固定的
+    # 8×8 有序抖动阈值，避免每帧重新生成噪点或引入彩噪。
+    lut = (_lin_to_srgb(lin[:, None]*g)*255).astype(np.float32)
+    vals = cv2.LUT(img, lut[:, None, :])
+    tile = np.array([[0, 2], [3, 1]], np.float32)
+    mat = tile
+    for _ in range(2):
+        mat = np.kron(mat, np.ones((2, 2), np.float32)) + mat.size*np.tile(tile, mat.shape)
+    threshold = (mat+0.5)/64-0.5
+    h, w = img.shape[:2]
+    noise = np.tile(threshold, ((h+7)//8, (w+7)//8))[:h, :w]
+    vals += noise[:, :, None]
+    return cv2.convertScaleAbs(vals)
 
 
 # ---------------------------------------------------------------- 主流程
+def _similarity_step(p, q, w, h):
+    """均匀网格上的稳健相似变换。保留整幅图共同发生的瞬时跳动。"""
+    if len(p) < 24:
+        return None
+    u = p.astype(np.float64)-[(w-1)/2, (h-1)/2]
+    v = q.astype(np.float64)-p
+    weight = np.ones(len(p))
+    for _ in range(6):
+        wt = weight[:, None]/weight.sum()
+        a, b = np.sum(wt*u, axis=0), np.sum(wt*v, axis=0)
+        x, y = u-a, v-b
+        den = np.sum(wt*x*x)
+        if den < 1:
+            return None
+        ds = np.sum(wt*x*y)/den
+        dr = np.sum(weight*(x[:, 0]*y[:, 1]-x[:, 1]*y[:, 0]))/(weight.sum()*den)
+        D = np.array([[ds, -dr], [dr, ds]])
+        d = b-D@a
+        err = np.linalg.norm(v-u@D.T-d, axis=1)
+        weight = 1/(1+(err/max(0.2, 1.5*np.median(err)))**2)
+    return (*d, math.degrees(math.atan2(dr, 1+ds)), math.hypot(1+ds, dr))
+
+
+def measure_grid(files, roi):
+    """每帧重新均匀取点，避免长链集中在少数楼顶。每帧只用一张全局变换。"""
+    prev = None
+    steps, quality = [], []
+    for i, path in enumerate(files):
+        img = imread_any(path)
+        if prev is None:
+            h, w = img.shape[:2]
+            k = w/PROXY_W
+            ph = round(h/k)
+            pts = _grid(roi, PROXY_W, ph, 52, 26)
+        if img.shape[:2] != (h, w):
+            raise SystemExit(f"第 {i+1} 帧尺寸与首帧不一致")
+        g = cv2.cvtColor(cv2.resize(img, (PROXY_W, ph), interpolation=cv2.INTER_AREA),
+                         cv2.COLOR_BGR2GRAY)
+        if prev is None:
+            steps.append((0, 0, 0, 1))
+            quality.append((len(pts), 1.0))
+        else:
+            p, q = _matches(prev, g, pts, 33)
+            step = _similarity_step(p, q, PROXY_W, ph)
+            if step is None:
+                raise SystemExit(f"第 {i+1} 帧有效跟踪点不足，请调整 --roi 或改用 --reg lk")
+            steps.append(step)
+            quality.append((len(p), len(p)/len(pts)))
+        prev = g
+        if (i+1) % 50 == 0:
+            print(f"  网格光流 {i+1}/{len(files)}", flush=True)
+    shifts = _integrate(steps, k, w, h)
+    return np.column_stack([shifts, quality]), w, h
+
+
+def _integrate(steps, k, w, h):
+    T = np.eye(3)
+    out = []
+    for step in steps:
+        T = _A_of(step, PROXY_W, round(h/k)) @ T
+        out.append(_params_from_T(T, k, w, h))
+    out = np.array(out)
+    out[:, 2] = np.degrees(np.unwrap(np.radians(out[:, 2])))
+    return out
+
+
+
+def moving_track(files, a):
+    if a.reg == "grid":
+        return "grid", *measure_grid(files, a.roi)
+    info = inspect_track(files)
+    reg = getattr(a, "reg", "auto")
+    if reg == "auto":
+        reg, why = pick_reg(info, getattr(a, "ecc_motion", "euclidean"))
+        print(f"  配准自检：{why} → 用 {'ECC 全画幅' if reg == 'ecc' else '链式 lk'}", flush=True)
+    if reg == "ecc":
+        print("  配准方式：逐对 ECC 全画幅（吃重复纹理/流云更稳）+ 长基线锚定", flush=True)
+        shifts, orig_w, orig_h = measure_ecc(files, a.roi,
+                                             motion=getattr(a, "ecc_motion", "euclidean"),
+                                             redetect=a.redetect)
+    else:
+        shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect)
+    check_track_against_truth(shifts, info)
+    return reg, shifts, orig_w, orig_h
+
+
 def cmd_run(a):
     src = a.source.resolve()
     outdir = a.out.resolve()
@@ -894,19 +1004,7 @@ def cmd_run(a):
     print("阶段1/4 配准 ...", flush=True)
     moving = a.mode == "moving"
     if moving:
-        info = inspect_track(files)
-        reg = getattr(a, "reg", "auto")
-        if reg == "auto":
-            reg, why = pick_reg(info, getattr(a, "ecc_motion", "euclidean"))
-            print(f"  配准自检：{why} → 用 {'ECC 全画幅' if reg == 'ecc' else '链式 lk'}", flush=True)
-        if reg == "ecc":
-            print("  配准方式：逐对 ECC 全画幅（吃重复纹理/流云更稳）+ 长基线锚定", flush=True)
-            shifts, orig_w, orig_h = measure_ecc(files, a.roi,
-                                                 motion=getattr(a, "ecc_motion", "euclidean"),
-                                                 redetect=a.redetect)
-        else:
-            shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect)
-        check_track_against_truth(shifts, info)
+        reg, shifts, orig_w, orig_h = moving_track(files, a)
         samples = []
         if not a.no_lock:
             print("  移动延时不做山体锁帧（构图在变，静态天际线掩膜无意义），已自动关闭")
@@ -916,25 +1014,18 @@ def cmd_run(a):
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"  位移 dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}] (原始像素)")
 
-    # 轨迹本身先中值去单帧跳点：跳点留在轨迹里，高斯平滑只会把它摊成前后十几帧的晃，
-    # 修正量也会跟着抖，所以要在算修正之前把它从「估计值」里剔掉。
-    if getattr(a, "median", 5) and len(files) >= 5:
-        from scipy.ndimage import median_filter
-        n0 = len(shifts)
-        shifts = shifts.astype(np.float64)
-        shifts[:, :2] = median_filter(shifts[:, :2], size=(int(a.median) | 1, 1), mode="nearest")
-        shifts[:, 2] = median_filter(shifts[:, 2], size=(int(a.median) | 1,), mode="nearest")
-        shifts[:, 3] = median_filter(shifts[:, 3], size=(int(a.median) | 1,), mode="nearest")
-        print(f"  轨迹中值过滤（窗 {int(a.median) | 1} 帧）已应用于 {n0} 帧")
+    # 实测轨迹用于反算补偿。若先做中值，真实的一帧震动会失去补偿。
+
 
     # 去闪：必须在对齐之后、锁帧之前算，否则时域平均会把亮度变化抹成残影
     corr = None
     if a.deflicker:
         print("  测亮度闪 ...", flush=True)
-        corr, yser, evser = measure_flicker(files, shifts, a.roi, a.defl_sigma, a.defl_limit)
-        print(f"  亮度闪 σ {yser.std():.4f} EV -> {(yser + evser).std():.4f} EV"
-              f"   峰值 PEV {yser.max() - yser.min():.4f} -> {(yser + evser).max() - (yser + evser).min():.4f}"
-              f"   最大校正 {np.abs(evser).max():.3f} EV")
+        corr, yser, evser = measure_flicker(files, shifts, a.roi, a.defl_sigma, a.defl_limit, strength=a.defl_strength)
+        print(f"  相对曝光逐帧变化 σ {np.diff(yser).std():.4f} EV -> "
+              f"{np.diff(yser+evser).std():.4f} EV，最大校正 {np.abs(evser).max():.3f} EV")
+        np.savetxt(outdir / "exposure.csv", np.c_[np.arange(len(files)), yser, evser, corr],
+                   delimiter=",", header="frame,relative_ev,delta_ev,red,green,blue", comments="")
 
     # 画幅
     thetas, scales = shifts[:, 2], shifts[:, 3]
@@ -1037,22 +1128,23 @@ def cmd_run(a):
         modes = ["source", "resize"] if a.panel_mode == "both" else [a.panel_mode]
         for pm in modes:
             if pm == "source" and alpha is not None:
-                # 锁帧需要逐帧混合，源分辨率直采无法复现，退回从成片缩
+                # 锁帧需要逐帧混合，原图面积滤波无法复现，退回从成片缩
                 print("  锁帧模式下对比片只能用 resize 口径")
                 pm = "resize"
                 if pm in cmp_enc:
                     continue
             fn = "compare-1080p.mp4" if len(cmp_enc) == 0 else "compare-1080p-from4k.mp4"
             cmp_path = outdir / fn
+            # 细密纹理中的弱亮度变化易受帧间压缩影响。高质量评测时给编码器额外余量。
+            rate = (["-crf", "14", "-maxrate", "65M", "-bufsize", "90M",
+                     "-x264-params", "mbtree=0:aq-mode=2"] if a.compare_hq else
+                    ["-crf", "17", "-maxrate", "30M", "-bufsize", "60M"])
             cmp_enc[pm] = (subprocess.Popen(
                 [ff, "-y", "-v", "error",
                  "-f", "rawvideo", "-pix_fmt", "bgr24",
-                 "-s", f"{cw}x{ch*2+6}", "-r", str(a.fps), "-i", "-",
-                 "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                 # 对比片是拿来在电脑/手机上直接放的，码率必须封顶：
-                 # 满屏高楼、几乎不动的画面 crf18 会冲到 80~115 Mbps，
-                 # 很多播放器解不动就掉帧，看起来像「抖」——其实是播放卡。
-                 "-maxrate", "30M", "-bufsize", "60M",
+                 "-s", f"{cw}x{ch*2}", "-r", str(a.fps), "-i", "-",
+                 "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+                 "-c:v", "libx264", "-preset", a.preset, *rate,
                  "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
                  "-color_trc", "bt709", "-colorspace", "bt709",
                  "-movflags", "+faststart", str(cmp_path)],
@@ -1084,10 +1176,11 @@ def cmd_run(a):
         if full.shape[0] != orig_h or full.shape[1] != orig_w:
             raise SystemExit(f"第 {k} 帧尺寸与首帧不一致")
         M = mats[k] if mats is not None else frame_matrix(k)
-        aligned = cv2.warpAffine(full, M, (out_w, out_h),
+        preview_only = p_master is None and alpha is None and set(cmp_enc) == {"source"}
+        aligned = None if preview_only else cv2.warpAffine(full, M, (out_w, out_h),
                                  flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                                  borderMode=cv2.BORDER_REFLECT_101)
-        if corr is not None:
+        if corr is not None and aligned is not None:
             aligned = apply_ev(aligned, corr[k])
         panels = {}
         if p_cmp:
@@ -1097,15 +1190,20 @@ def cmd_run(a):
             if "resize" in cmp_enc:
                 panels["resize"] = panels["raw"]
             if "source" in cmp_enc:
-                # 直接从原图在 1920 目标分辨率上重采样，避免 4K 中间帧带来的二次软化
-                # M 把「成片像素」映到原图：面板像素 p -> 成片像素 p*out_w/1920
-                kp = out_w / 1920.0
-                M3 = np.vstack([M, [0.0, 0.0, 1.0]])
-                Mp = (M3 @ np.array([[kp, 0, 0], [0, kp, 0], [0, 0, 1.0]], np.float64))[:2]
+                # 先按输出比例面积滤波，避免高楼窗格直接缩采时出现摩尔纹和明暗爬动。
+                # 像素中心和 resize 的半像素约定对齐。
+                pw, ph = round(orig_w*cw/crop_w), round(orig_h*ch/crop_h)
+                src_small = cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA)
+                kx, ky = pw/orig_w, ph/orig_h
+                S = np.array([[kx, 0, (kx-1)/2], [0, ky, (ky-1)/2], [0, 0, 1]])
+                P = np.array([[crop_w/cw, 0, x0+(crop_w/cw-1)/2],
+                              [0, crop_h/ch, y0+(crop_h/ch-1)/2], [0, 0, 1]])
+                C = Clist[k] if moving else _A_of(shifts[k], orig_w, orig_h)
                 panels["source"] = cv2.warpAffine(
-                    full, Mp, (1920, 1080),
+                    src_small, (S @ C @ P)[:2], (cw, ch),
                     flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                     borderMode=cv2.BORDER_REFLECT_101)
+
                 if corr is not None:
                     panels["source"] = apply_ev(panels["source"], corr[k])
         return aligned, panels
@@ -1116,7 +1214,8 @@ def cmd_run(a):
         while nxt <= k:
             f4k, pan = render(nxt)
             q.append((f4k, pan))
-            acc = f4k.astype(np.uint16) if acc is None else acc + f4k
+            if alpha is not None:
+                acc = f4k.astype(np.uint16) if acc is None else acc + f4k
             nxt += 1
 
     for i in range(len(files)):
@@ -1137,8 +1236,10 @@ def cmd_run(a):
         if p_cmp:
             raw_panels = q[i - (nxt - cnt)][1]
             top = tag_panel(np.ascontiguousarray(raw_panels["raw"]).copy(),
-                            "原始素材", f"frame {i+1} · 未做任何稳定", f_big, f_small)
-            lock_tag = "对齐" if alpha is None else "对齐 + 山体锁定"
+                            "原始素材", f"{i+1:03d} / {len(files)}", f_big, f_small)
+            lock_tag = "增稳" if alpha is None else "增稳 + 山体锁定"
+            if corr is not None:
+                lock_tag = "去闪 + " + lock_tag
             for pm, (proc, _p) in cmp_enc.items():
                 if pm == "resize":
                     bot = cv2.resize(out, (1920, 1080), interpolation=cv2.INTER_AREA)
@@ -1146,9 +1247,10 @@ def cmd_run(a):
                     bot = raw_panels.get("source")
                     if bot is None:
                         bot = cv2.resize(out, (1920, 1080), interpolation=cv2.INTER_AREA)
-                bot = tag_panel(np.ascontiguousarray(bot), "处理版",
-                                f"frame {i+1} · {lock_tag}", f_big, f_small)
-                stack = np.vstack([top, np.full((6, 1920, 3), 16, np.uint8), bot])
+                bot = tag_panel(np.ascontiguousarray(bot), lock_tag,
+                                f"{i+1:03d} / {len(files)}", f_big, f_small)
+                stack = np.vstack([top, bot])
+                stack[ch-1:ch+1] = 16
                 try:
                     proc.stdin.write(stack.tobytes())
                 except BrokenPipeError:
@@ -1156,7 +1258,8 @@ def cmd_run(a):
 
         while q and (nxt - len(q)) < (i + 1 - half):
             old = q.popleft()
-            acc = acc - old[0].astype(np.uint16)
+            if alpha is not None:
+                acc = acc - old[0].astype(np.uint16)
 
         if (i + 1) % 30 == 0 or i + 1 == len(files):
             print(f"  渲染 {i+1}/{len(files)}", flush=True)
@@ -1199,16 +1302,16 @@ def cmd_run(a):
                     f"{master.name}  {out_w}x{out_h} @ {a.fps}fps  H.264 High10 / {a.bitrate}"),
         f"裁切: {crop_w}x{crop_h} at ({x0},{y0})   最大补偿 {max_sx:.1f} / {max_sy:.1f} px",
         f"位移: dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}]",
-        "模式: " + (f"移动延时（{'ECC 全画幅' if reg == 'ecc' else '链式'}配准 + 轨迹平滑 {a.smooth} 帧）"
+        "模式: " + (f"移动延时（{reg} 配准 + 轨迹平滑 {a.smooth} 帧）"
                     if moving else "固定延时（锚定首帧）"),
         f"旋转: [{thetas.min():+.4f},{thetas.max():+.4f}]°   缩放 [{scales.min():.6f},{scales.max():.6f}]"
         f"（已按相似变换全量补偿）",
         f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
         + ("" if alpha is None or not a.band else f"（仅条带 y {a.band[0]:.2f}–{a.band[1]:.2f}）"),
         "去闪: " + ("关闭" if corr is None else
-                   f"开（σ {a.defl_sigma} 帧，限幅 ±{a.defl_limit} EV，最大校正 {np.abs(evser).max():.3f} EV）"),
+                   f"开（强度 {a.defl_strength}，σ {a.defl_sigma} 帧，限幅 ±{a.defl_limit} EV，最大校正 {np.abs(evser).max():.3f} EV）"),
         f"对比片: " + ("无" if not p_cmp else "、".join(
-            f"{p.name}（{'源分辨率直采' if pm == 'source' else '从成片缩小'}）"
+            f"{p.name}（{'原图面积滤波' if pm == 'source' else '从成片缩小'}）"
             for pm, (_pr, p) in cmp_enc.items())),
     ]
     (outdir / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
@@ -1223,19 +1326,19 @@ def cmd_probe(a):
     if a.limit:
         files = files[:a.limit]
     if a.mode == "moving":
-        print("移动延时模式：链式配准，不做首帧锚定", flush=True)
-        shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect)
+        reg, shifts, orig_w, orig_h = moving_track(files, a)
+
     else:
         shifts, orig_w, orig_h, _ = measure(files, a.roi, collect_samples=False)
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"分辨率 {orig_w}x{orig_h}  帧数 {len(files)}")
     print(f"dx 范围 [{dxs.min():+.2f},{dxs.max():+.2f}]  dy 范围 [{dys.min():+.2f},{dys.max():+.2f}]")
-    rt = np.diff(dxs)
-    rty = np.diff(dys)
-    print(f"逐帧跳变 std: dx {rt.std():.2f}px  dy {rty.std():.2f}px（原始像素）")
+    rt, rty = np.diff(shifts[:, :2], axis=0).T
+    rt, rty = rt-_trend(rt, 12), rty-_trend(rty, 12)
+    print(f"逐帧跳变 std（去趋势）: dx {rt.std():.2f}px  dy {rty.std():.2f}px（原始像素）")
     drift = np.polyfit(np.arange(len(dys)), dys, 1)[0]
     print(f"dy 趋势 {drift:+.3f} px/帧（累计 {drift*len(dys):+.1f}px，匀速漂移）")
-    print(f"内点率最低 {min(s[5] for s in shifts):.2f}")
+    print(f"配准质量最低 {min(s[5] for s in shifts):.2f}")
     print(f"旋转 范围 [{shifts[:,2].min():+.4f},{shifts[:,2].max():+.4f}]°  "
           f"边缘反向错位 ±{0.5*orig_w*abs(np.radians(shifts[:,2])).max():.2f} px")
     print(f"缩放 变化 {100*(shifts[:,3].max()-shifts[:,3].min()):.3f}%")
@@ -1254,10 +1357,9 @@ def cmd_probe(a):
             print(f"4K 可用裁切 {cw}x{ch} at ({x0},{y0})  占原画幅 {100*cw/orig_w:.1f}%")
         except SystemExit as e:
             print(f"4K 不可行：{e}")
-    corr, ys, ev = measure_flicker(files, shifts, a.roi)
-    print(f"亮度闪 σ {ys.std():.4f} EV  峰峰 {ys.max()-ys.min():.4f} EV"
-          f"  校正后 σ {(ys+ev).std():.4f} EV  最大校正 {np.abs(ev).max():.3f} EV")
-
+    corr, ys, ev = measure_flicker(files, shifts, a.roi, a.defl_sigma, a.defl_limit, strength=a.defl_strength)
+    print(f"相对曝光逐帧变化 σ {np.diff(ys).std():.4f} EV -> "
+          f"{np.diff(ys+ev).std():.4f} EV，最大校正 {np.abs(ev).max():.3f} EV")
 
 # ---------------------------------------------------------------- CLI
 def main():
@@ -1284,9 +1386,9 @@ def main():
                        help="仅 moving：把不匀速的平移走位（走着停一下再走、起步先反飘一下）"
                             "重铺成 smoothstep 匀化曲线，起点终点不动、中段匀速。"
                             "高斯低通滤不掉这种低频顿挫，只能重铺轨迹；代价是多裁几像素")
-        p.add_argument("--reg", default="auto", choices=["auto", "lk", "ecc"],
+        p.add_argument("--reg", default="auto", choices=["auto", "lk", "ecc", "grid"],
                        help="移动延时配准方式：auto=先自检再选（默认，有明显推近/拉远→链式，"
-                            "否则全画幅 ECC）；lk=链式光流+SIFT 锚定；"
+                            "否则全画幅 ECC）；grid=区域网格光流 + 稳健相似变换；lk=链式光流+SIFT 锚定；"
                             "ecc=逐对 ECC 全画幅。云在飘、楼群纹理重复的白天素材用 ecc 最稳，"
                             "但 ECC 是 euclidean 时不吃缩放，前飞素材会被拉歪")
         p.add_argument("--ecc-motion", default="euclidean", choices=["euclidean", "affine"],
@@ -1299,7 +1401,11 @@ def main():
                        metavar=("AX", "AY"),
                        help="额外推近的锚点，0~1 画幅坐标；AY 调小=取景上移（多留天空、少留地面）")
         p.add_argument("--median", type=int, default=5,
-                       help="轨迹单帧跳点的中值滤波窗（帧，0 关闭）。只管单帧毛刺，不改变运镜")
+                       help="移动模式目标路径中值滤波窗（帧，0 关闭）")
+
+        p.add_argument("--defl-sigma", type=float, default=10.0, help="去闪的高斯核（帧），越大越平滑")
+        p.add_argument("--defl-limit", type=float, default=0.5, help="单帧最大校正量（EV）")
+        p.add_argument("--defl-strength", type=float, default=1.0, help="去闪校正强度（0 到 1）")
 
     r = sub.add_parser("run", help="出母版 + 对比片")
     add_common(r)
@@ -1315,8 +1421,10 @@ def main():
     r.add_argument("--band", nargs=2, type=float, default=None, metavar=("Y0", "Y1"),
                    help="只在该纵向条带内锁帧（0–1，如 0.42 0.50），用于山脊窄、下方云海在流动的素材")
     r.add_argument("--no-compare", action="store_true", help="不生成对比片")
+    r.add_argument("--compare-hq", action="store_true",
+                   help="高质量对比片（65 Mbps 封顶，适合检查细节和微弱闪烁）")
     r.add_argument("--panel-mode", default="source", choices=["source", "resize", "both"],
-                   help="对比片下栏口径：source=直接从原图重采样到 1080（锐，等同一次导出）；"
+                   help="对比片下栏口径：source=从原图面积滤波后增稳到 1080；"
                         "resize=从 4K 成片缩小（软，但和母版严格一致）；both=两版都出")
     r.add_argument("--no-master", action="store_true",
                    help="只出对比片，不写母版（快速看效果用）")
@@ -1324,9 +1432,7 @@ def main():
                    help="母版之外再压一份 4K 8bit、码率封顶 45 Mbps 的 review 文件。"
                         "120 Mbps 10bit 的母版很多机器/手机解不动，播放掉帧会被误当成抖动")
     r.add_argument("--deflicker", action="store_true",
-                   help="去亮度闪（静态地形区逐帧测 log2 亮度，高斯高频残差限幅校正，另治 R/B 白平衡漂移）")
-    r.add_argument("--defl-sigma", type=float, default=10.0, help="去闪的高斯核（帧），越大越平滑")
-    r.add_argument("--defl-limit", type=float, default=0.5, help="单帧最大校正量（EV）")
+                   help="去亮度闪（区域内跨帧跟踪测光，高斯高频残差限幅校正，另治 R/B 白平衡漂移）")
     r.add_argument("--ffmpeg", default=None)
     r.set_defaults(func=cmd_run)
 
@@ -1335,6 +1441,11 @@ def main():
     p.set_defaults(func=cmd_probe)
 
     a = ap.parse_args()
+    if not 0 <= a.defl_strength <= 1 or a.defl_sigma <= 0 or a.defl_limit < 0:
+        ap.error("去闪强度应在 0 到 1 之间，sigma 应大于 0，限幅应非负")
+    x0, y0, x1, y1 = a.roi
+    if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+        ap.error("--roi 要求 0 <= x0 < x1 <= 1，0 <= y0 < y1 <= 1")
     a.func(a)
 
 

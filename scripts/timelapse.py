@@ -2,7 +2,8 @@
 
 子命令：
   run      完整流程：配准 -> 对齐 -> 山体锁帧 -> 4K 母版 + 1080p 对比片
-  probe    只看素材的抖动与亮度，不渲染
+  inspect  抽样识别运动并给出建议
+  probe    全序列测量抖动与亮度，不渲染
 
 设计要点
   1. 固定模式与 grid 在 ROI 内取样，ECC 使用全画幅
@@ -15,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import subprocess
 import sys
@@ -23,6 +25,11 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+if __package__:
+    from .recognition import inspect_motion, check_comparison
+else:
+    from recognition import inspect_motion, check_comparison
 
 try:
     import imageio_ffmpeg
@@ -75,7 +82,7 @@ def list_frames(src: Path):
 
 
 # ---------------------------------------------------------------- 阶段1 配准
-def measure(files, roi, collect_samples=True):
+def measure(files, roi, collect_samples=True, rows=None):
     """返回 shifts(原始像素), orig_w/h, 以及对齐后的低分辨率样本（用于中值/掩膜）。"""
     ref = None
     pts = None
@@ -88,6 +95,8 @@ def measure(files, roi, collect_samples=True):
 
     for i, p in enumerate(files):
         full = imread_any(p)
+        if ref is not None and full.shape[:2] != (orig_h, orig_w):
+            raise SystemExit(f"第 {i+1} 帧尺寸与首帧不一致")
         if ref is None:
             orig_h, orig_w = full.shape[:2]
             k = orig_w / PROXY_W
@@ -95,6 +104,7 @@ def measure(files, roi, collect_samples=True):
         pw = PROXY_W
         ph = int(round(orig_h / k))
         g = cv2.resize(g, (pw, ph), interpolation=cv2.INTER_AREA)
+        proxy = g
         g = bandpass(g)
 
         if ref is None:
@@ -107,6 +117,8 @@ def measure(files, roi, collect_samples=True):
             if pts is None or len(pts) < 12:
                 raise SystemExit("ROI 内特征点不足，换个 --roi")
             shifts.append((0.0, 0.0, 0.0, 1.0, len(pts), 1.0))
+            if rows is not None:
+                rows.add(proxy)
             if collect_samples and i in sample_idx:
                 samples.append(cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA))
             continue
@@ -130,6 +142,8 @@ def measure(files, roi, collect_samples=True):
         shifts.append((dx, dy, theta, scale,
                        int((inl.ravel() == 1).sum()), float((inl.ravel() == 1).mean())))
 
+        if rows is not None:
+            rows.add(proxy, A)
         if collect_samples and i in sample_idx:
             samples.append(cv2.warpAffine(cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA),
                                           A.astype(np.float64), (pw, ph),
@@ -564,15 +578,8 @@ def _proxy_gray(path, W=PROXY_W):
     return g.astype(np.float32) / 255.0, w / W
 
 
-def inspect_track(files, roi=None, sample=12):
-    """开工前的自检：这段素材该用哪种配准、位移有多大。
-
-    三个量：首末帧 ECC 的**缩放**（决定 euclidean 够不够）、相关系数（决定全画幅估计可不可信）、
-    总位移的量级。前飞那种 2 倍推近的素材，euclidean 会一直漏掉缩放，
-    必须走链式（lk）或 affine；而横移、环绕、悬停这类前后景大小基本不变的，ECC 最稳。
-    """
-    n = len(files)
-    idx = sorted(set(int(round(i * (n - 1) / max(1, sample - 1))) for i in range(sample)))
+def inspect_track(files):
+    """为显式链式配准及 ECC 提供首末帧参考，单独用于漂移提示。"""
     g0, k = _proxy_gray(files[0])
     g1, _ = _proxy_gray(files[-1])
     crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-7)
@@ -585,15 +592,6 @@ def inspect_track(files, roi=None, sample=12):
     except cv2.error:
         pass
     return out
-
-
-def pick_reg(info, ecc_motion="euclidean"):
-    """按自检结果选配准器：有明显推近/拉远走链式，其余走 ECC。"""
-    if abs(info["scale"] - 1.0) > 0.03:
-        return "lk", f"首末缩放 {info['scale']:.3f}（有推近/拉远，euclidean 会漏缩放）"
-    if info["cc"] < 0.35:
-        return "lk", f"首末帧互配没收敛（cc {info['cc']:.2f}，大转向/推近/曝光差都会这样），走链式"
-    return "ecc", f"首末缩放 {info['scale']:.3f}、相关系数 {info['cc']:.2f}（无缩放变化，全画幅最稳）"
 
 
 def check_track_against_truth(shifts, info, warn=0.25):
@@ -773,7 +771,6 @@ def fit_crop(orig_w, orig_h, Clist, out_w, out_h, margin=8):
     return best
 
 
-
 # ---------------------------------------------------------------- 去闪
 
 
@@ -815,7 +812,9 @@ def _grid(roi, w, h, nx, ny):
     return np.stack(np.meshgrid(x, y), axis=-1).reshape(-1, 2).astype(np.float32)
 
 
-def _exposure_step(prev, curr, points):
+def _exposure_step(prev, curr, points, sides=None):
+    if sides is not None:
+        sides.append((np.nan, np.nan))
     # 在同一地物上测相邻帧的光度比。局部光流只用于取样，不变形画面。
     p, q = _matches(prev[0], curr[0], points, 19)
     if len(p) < 16:
@@ -830,6 +829,10 @@ def _exposure_step(prev, curr, points):
     if valid.sum() < 16:
         return np.zeros(3)
     dy = np.log2(yb[valid] / ya[valid])
+    if sides is not None:
+        left = p[valid, 0] < points[:, 0].mean()
+        if min(left.sum(), (~left).sum()) >= 12:
+            sides[-1] = (np.median(dy[left]), np.median(dy[~left]))
     median = np.median(dy)
     agree = np.abs(dy-median) < max(0.015, 2.5*np.median(np.abs(dy-median)))
     dc = np.log2((b[valid][agree]+0.001)/(a[valid][agree]+0.001))
@@ -855,14 +858,14 @@ def _trend(x, sigma):
     return (avg + cov*((t-m)/var)[:, None]).reshape(x.shape)
 
 
-def measure_flicker(files, shifts, roi, sigma=10.0, limit=0.5, pw=720, strength=1.0):
+def measure_flicker(files, shifts, roi, sigma=10.0, limit=0.5, pw=720, strength=1.0, sides=None):
     """积分邻帧曝光增量，去掉慢趋势，只校正全局一致的短期明暗及色偏。"""
     prev = _photo_proxy(files[0], pw)
     points = _grid(roi, pw, len(prev[0]), 36, 20)
     steps = [np.zeros(3)]
     for p in files[1:]:
         curr = _photo_proxy(p, pw)
-        steps.append(_exposure_step(prev, curr, points))
+        steps.append(_exposure_step(prev, curr, points, sides))
         prev = curr
     curve = np.cumsum(steps, axis=0)
     y = curve[:, 0]
@@ -919,6 +922,10 @@ def _similarity_step(p, q, w, h):
     return (*d, math.degrees(math.atan2(dr, 1+ds)), math.hypot(1+ds, dr))
 
 
+class GridTrackingError(SystemExit):
+    """区域光流丢失，可用其他配准器重试。"""
+
+
 def measure_grid(files, roi):
     """每帧重新均匀取点，避免长链集中在少数楼顶。每帧只用一张全局变换。"""
     prev = None
@@ -941,7 +948,7 @@ def measure_grid(files, roi):
             p, q = _matches(prev, g, pts, 33)
             step = _similarity_step(p, q, PROXY_W, ph)
             if step is None:
-                raise SystemExit(f"第 {i+1} 帧有效跟踪点不足，请调整 --roi 或改用 --reg lk")
+                raise GridTrackingError(f"第 {i+1} 帧有效跟踪点不足，请调整 --roi 或改用 --reg lk")
             steps.append(step)
             quality.append((len(p), len(p)/len(pts)))
         prev = g
@@ -962,15 +969,142 @@ def _integrate(steps, k, w, h):
     return out
 
 
+def inspect_plan(files, a):
+    """仅抽样，不渲染。显式模式始终优先于识别结果。"""
+    try:
+        info = inspect_motion(files, a.roi)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    mode = info["mode"] if a.mode == "auto" else a.mode
+    if a.mode == "static" or (a.mode == "moving" and a.reg != "auto"):
+        info["roi"] = a.roi or [0.05, 0.40, 0.95, 0.78]
+    info["selected_mode"] = mode
+    if mode == "moving":
+        # 稳定地物足够时优先区域光流。全画面近似刚性且没有指定区域时可选 ECC。
+        reg = a.reg
+        if reg == "auto":
+            if info.get("inlier_ratio", 0) < 0.08:
+                reg = "lk"
+            elif (a.roi is None and info.get("scale_ratio", 2) < 1.008
+                  and info.get("rotation_span_deg", 90) < 2
+                  and info.get("residual_px", 10) < 0.35 and info["roi"][1] <= 0.2
+                  and info.get("span_px", 999) < 120):
+                reg = "ecc"
+            else:
+                reg = "grid"
+        info["reg"] = reg
+        turn = info.get("rotation_span_deg", 0) > 6
+        zoom = info.get("scale_ratio", 1) > 1.045
+        target = 22 if turn else 24 if zoom else 26
+        default = 15 if a.mode == "moving" and a.reg != "auto" else min(target, max(2, len(files)//6))
+        info["smooth"] = a.smooth if a.smooth is not None else default
+    return info
+
+
+def cmd_inspect(a):
+    files = list_frames(a.source.resolve())
+    info = inspect_plan(files[:a.limit or None], a)
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+def prepare(files, a):
+    a.automatic = a.mode == "auto"
+    a.auto_smooth = a.smooth is None
+    a.auto_reg = a.reg == "auto"
+    if a.automatic or (a.mode == "moving" and a.auto_reg):
+        info = inspect_plan(files, a)
+    else:
+        info = dict(selected_mode=a.mode, kind="手动指定", frames=len(files),
+                    roi=a.roi or [0.05, 0.40, 0.95, 0.78])
+    print("模式选择", json.dumps(info, ensure_ascii=False), flush=True)
+    if info["selected_mode"] == "uncertain":
+        raise SystemExit(f"需要确认拍摄类型（{info['kind']}）。相机是否有意移动？"
+                         "固定机位用 --mode static，移动运镜用 --mode moving。")
+    a.plan = info
+    a.mode = info["selected_mode"]
+    a.roi = info["roi"]
+    a.reg = info.get("reg", a.reg)
+    a.smooth = info.get("smooth", a.smooth if a.smooth is not None else 15.0)
+    if a.automatic and a.mode == "moving" and info.get("rotation_span_deg", 0) > 6:
+        a.no_scale_monotone = True
+    # 未知场景不要把车流、树叶或水面做时域平均。只有显式锁定时才启用。
+    if a.automatic and a.mode == "static" and not getattr(a, "band", None):
+        a.no_lock = True
+
+
+def exposure_plan(files, shifts, a):
+    if a.deflicker is False:
+        a.plan.update(deflicker="手动关闭", strength=0.0)
+        return None
+    auto = a.deflicker is None and a.defl_strength is None
+    strength = 1.0 if a.defl_strength is None else a.defl_strength
+    sides = [] if auto else None
+    corr, ys, ev = measure_flicker(files, shifts, a.roi, a.defl_sigma, a.defl_limit,
+                                  strength=strength, sides=sides)
+    if auto:
+        strength, note = flicker_strength(sides)
+        corr *= strength
+        ev *= strength
+        a.plan["deflicker"] = note
+    else:
+        a.plan["deflicker"] = "手动指定"
+    a.defl_strength = strength
+    a.plan["strength"] = strength
+    print(f"去闪 {a.plan['deflicker']}，强度 {strength:.2f}，相对曝光逐帧变化 σ "
+          f"{np.diff(ys).std():.4f} → {np.diff(ys+ev).std():.4f} EV，"
+          f"最大校正 {np.abs(ev).max():.3f} EV", flush=True)
+    return (corr, ys, ev) if strength > 0 else None
+
+
+def flicker_strength(sides):
+    """只响应跨区域同步的高频亮度变化，避免单边车灯或构图变化引起全局校正。"""
+    if len(sides) < 6:
+        return 0.0, "有效帧不足"
+    z = np.asarray(sides)
+    valid = np.isfinite(z).all(axis=1)
+    if valid.mean() < 0.65:
+        return 0.0, "跨区域测光不足"
+    high = (np.nan_to_num(z) - _trend(np.nan_to_num(z), 4))[valid]
+    x, y = high.T
+    power = np.mean(x*y)
+    overlap = 2*power / max(1.e-10, np.mean(x*x+y*y))
+    rms = math.sqrt(max(0, power))
+    note = f"左右区域同步波动 {rms:.4f} EV，一致性 {overlap:.2f}"
+    if rms < 0.003 or overlap < 0.40:
+        return 0.0, note
+    return round(float(np.clip(rms/0.007, 0.40, 1.0)), 2), note
+
+
+def trajectory(shifts, w, h, a, out_w, out_h):
+    """自动窗口过度裁切时缩短窗口再试，显式窗口保持原值。"""
+    measured = np.array([_A_of(row, w, h) for row in shifts])
+    while True:
+        sm = stabilized_path(shifts, a)
+        target = np.array([_A_of(row, w, h) for row in sm])
+        correction = measured @ np.linalg.inv(target)
+        try:
+            crop = fit_crop(w, h, correction, out_w, out_h)
+        except SystemExit:
+            if not a.auto_smooth or a.smooth <= 3 or w <= out_w or h <= out_h:
+                raise
+        else:
+            if not a.auto_smooth or crop[0]/w >= 0.88 or a.smooth <= 3:
+                return correction, crop
+        a.smooth = max(3, int(a.smooth*0.7))
+        print(f"缩短自动平滑窗口至 {a.smooth} 帧，重新计算安全画幅", flush=True)
+
 
 def moving_track(files, a):
     if a.reg == "grid":
-        return "grid", *measure_grid(files, a.roi)
+        try:
+            return "grid", *measure_grid(files, a.roi)
+        except GridTrackingError as exc:
+            if not a.auto_reg:
+                raise
+            print(f"{exc}，自动回退到链式配准", flush=True)
+            return "lk", *measure_chain(files, a.roi, a.redetect)
     info = inspect_track(files)
-    reg = getattr(a, "reg", "auto")
-    if reg == "auto":
-        reg, why = pick_reg(info, getattr(a, "ecc_motion", "euclidean"))
-        print(f"  配准自检：{why} → 用 {'ECC 全画幅' if reg == 'ecc' else '链式 lk'}", flush=True)
+    reg = a.reg
     if reg == "ecc":
         print("  配准方式：逐对 ECC 全画幅（吃重复纹理/流云更稳）+ 长基线锚定", flush=True)
         shifts, orig_w, orig_h = measure_ecc(files, a.roi,
@@ -982,12 +1116,31 @@ def moving_track(files, a):
     return reg, shifts, orig_w, orig_h
 
 
+def static_track(files, a, collect_samples):
+    rows = None
+    if a.row_stabilize:
+        if __package__:
+            from .static_rows import RowStabilizer
+        else:
+            from static_rows import RowStabilizer
+        rows = RowStabilizer(len(files))
+    shifts, w, h, samples = measure(files, a.roi, collect_samples, rows)
+    if rows is not None:
+        accepted = sum(check["accepted"] for check in rows.checks)
+        print(f"固定镜头分行补偿：{accepted}/{len(rows.checks)} 个窗口通过验证", flush=True)
+        a.plan["row_stabilization"] = dict(active=rows.active, windows=rows.checks)
+        if not rows.active:
+            rows = None
+    else:
+        a.plan["row_stabilization"] = dict(active=False, disabled=True)
+    return shifts, w, h, samples, rows
+
+
 def cmd_run(a):
     src = a.source.resolve()
     outdir = a.out.resolve()
     if src == outdir or src in outdir.parents:
         raise SystemExit("输出目录不能放在源素材里，原始 JPG 必须保持原样")
-    outdir.mkdir(parents=True, exist_ok=True)
 
     files = list_frames(src)
     if a.limit:
@@ -995,14 +1148,20 @@ def cmd_run(a):
     if len(files) < 3:
         raise SystemExit("帧数太少")
 
+    prepare(files, a)
+    outdir.mkdir(parents=True, exist_ok=True)
     out_w = a.width
     out_h = a.height or int(round(out_w * 9 / 16))
+    if a.no_master and a.panel_mode == "source" and (a.mode == "moving" or a.no_lock):
+        # 只生成对比片时，不需要为未生成的 4K 母版预留画幅。
+        out_w, out_h = 1920, 1080
     out_h = out_h // 2 * 2
 
     print(f"源目录 {src}\n帧数 {len(files)}  目标 {out_w}x{out_h} @ {a.fps}fps")
 
     print("阶段1/4 配准 ...", flush=True)
     moving = a.mode == "moving"
+    rows = None
     if moving:
         reg, shifts, orig_w, orig_h = moving_track(files, a)
         samples = []
@@ -1010,20 +1169,15 @@ def cmd_run(a):
             print("  移动延时不做山体锁帧（构图在变，静态天际线掩膜无意义），已自动关闭")
         a.no_lock = True
     else:
-        shifts, orig_w, orig_h, samples = measure(files, a.roi, collect_samples=not a.no_lock)
+        shifts, orig_w, orig_h, samples, rows = static_track(files, a, not a.no_lock)
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"  位移 dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}] (原始像素)")
 
-    # 实测轨迹用于反算补偿。若先做中值，真实的一帧震动会失去补偿。
-
-
-    # 去闪：必须在对齐之后、锁帧之前算，否则时域平均会把亮度变化抹成残影
+    # 保留实测轨迹用于补偿，只在目标运镜上平滑。
     corr = None
-    if a.deflicker:
-        print("  测亮度闪 ...", flush=True)
-        corr, yser, evser = measure_flicker(files, shifts, a.roi, a.defl_sigma, a.defl_limit, strength=a.defl_strength)
-        print(f"  相对曝光逐帧变化 σ {np.diff(yser).std():.4f} EV -> "
-              f"{np.diff(yser+evser).std():.4f} EV，最大校正 {np.abs(evser).max():.3f} EV")
+    exposure = exposure_plan(files, shifts, a)
+    if exposure is not None:
+        corr, yser, evser = exposure
         np.savetxt(outdir / "exposure.csv", np.c_[np.arange(len(files)), yser, evser, corr],
                    delimiter=",", header="frame,relative_ev,delta_ev,red,green,blue", comments="")
 
@@ -1031,25 +1185,27 @@ def cmd_run(a):
     thetas, scales = shifts[:, 2], shifts[:, 3]
     Clist = None
     if moving:
-        # 移动延时：真正的「修正量」是原始轨迹与平滑轨迹之差，裁切要按这个差来留
-        sm = stabilized_path(shifts, a)
-        A_raw = [_A_of(shifts[i], orig_w, orig_h) for i in range(len(files))]
-        A_sm = [_A_of(sm[i], orig_w, orig_h) for i in range(len(files))]
-        Clist = [A_raw[i] @ np.linalg.inv(A_sm[i]) for i in range(len(files))]
+        # 对比片可缩放到面板尺寸，只有交付母版才要求原生分辨率。
+        need_w, need_h = (16, 9) if a.no_master and a.panel_mode == "source" else (out_w, out_h)
+        Clist, (crop_w, crop_h, x0, y0) = trajectory(shifts, orig_w, orig_h, a, need_w, need_h)
         cx_, cy_ = (orig_w - 1) / 2.0, (orig_h - 1) / 2.0
         cdx = np.array([C[0, 0] * cx_ + C[0, 1] * cy_ + C[0, 2] - cx_ for C in Clist])
         cdy = np.array([C[1, 0] * cx_ + C[1, 1] * cy_ + C[1, 2] - cy_ for C in Clist])
         max_sx, max_sy = float(np.abs(cdx).max()), float(np.abs(cdy).max())
         print(f"  轨迹平滑 窗口 {a.smooth} 帧   修正 dx [{cdx.min():+.1f},{cdx.max():+.1f}]"
               f" dy [{cdy.min():+.1f},{cdy.max():+.1f}] px")
-        crop_w, crop_h, x0, y0 = fit_crop(orig_w, orig_h, Clist, out_w, out_h)
     else:
         # 固定延时：抠掉最大位移 + 边距，保持 16:9
         # 旋转与缩放会让画幅四角额外外扩，边距必须跟着加，否则会采样到画面外
         rot_extra = 0.5 * math.hypot(orig_w, orig_h) * abs(np.radians(thetas)).max()
         scale_extra = 0.5 * max(orig_w, orig_h) * max(0.0, scales.max() - 1.0, 1.0 - scales.min())
-        max_sx = max(abs(dxs.min()), abs(dxs.max())) + MARGIN + rot_extra + scale_extra
-        max_sy = max(abs(dys.min()), abs(dys.max())) + MARGIN + rot_extra + scale_extra
+        margin = MARGIN
+        if rows is not None:
+            # 预留分行补偿的采样边距，超高分辨率素材按原图比例换算。
+            bound = np.abs(rows.path).sum(axis=2).max()
+            margin = max(margin, math.ceil(3 + math.sqrt(2)*bound*orig_w/rows.width*scales.max()))
+        max_sx = max(abs(dxs.min()), abs(dxs.max())) + margin + rot_extra + scale_extra
+        max_sy = max(abs(dys.min()), abs(dys.max())) + margin + rot_extra + scale_extra
         avail_w = orig_w - 2 * max_sx
         avail_h = orig_h - 2 * max_sy
         if avail_w / avail_h > 16 / 9:
@@ -1126,10 +1282,12 @@ def cmd_run(a):
     if not a.no_compare:
         f_big, f_small = _font(30), _font(22)
         modes = ["source", "resize"] if a.panel_mode == "both" else [a.panel_mode]
+        if rows is not None and a.panel_mode == "both":
+            modes = ["resize"]
         for pm in modes:
-            if pm == "source" and alpha is not None:
+            if pm == "source" and (alpha is not None or rows is not None):
                 # 锁帧需要逐帧混合，原图面积滤波无法复现，退回从成片缩
-                print("  锁帧模式下对比片只能用 resize 口径")
+                print("  锁帧或分行补偿时，对比片下栏取自处理画面")
                 pm = "resize"
                 if pm in cmp_enc:
                     continue
@@ -1177,9 +1335,12 @@ def cmd_run(a):
             raise SystemExit(f"第 {k} 帧尺寸与首帧不一致")
         M = mats[k] if mats is not None else frame_matrix(k)
         preview_only = p_master is None and alpha is None and set(cmp_enc) == {"source"}
-        aligned = None if preview_only else cv2.warpAffine(full, M, (out_w, out_h),
-                                 flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                                 borderMode=cv2.BORDER_REFLECT_101)
+        if rows is not None:
+            aligned = rows.warp(full, M, Scrop, out_w, out_h, k)
+        else:
+            aligned = None if preview_only else cv2.warpAffine(full, M, (out_w, out_h),
+                                     flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                     borderMode=cv2.BORDER_REFLECT_101)
         if corr is not None and aligned is not None:
             aligned = apply_ev(aligned, corr[k])
         panels = {}
@@ -1295,6 +1456,20 @@ def cmd_run(a):
                np.c_[np.arange(len(files)), shifts[:, 0], shifts[:, 1], shifts[:, 2], shifts[:, 3]],
                delimiter=",", header="frame,dx,dy,theta_deg,scale", comments="",
                fmt=["%d", "%.4f", "%.4f", "%.5f", "%.7f"])
+    if moving:
+        a.plan.update(reg=reg, smooth=a.smooth)
+    a.plan["crop"] = [crop_w, crop_h, x0, y0]
+    a.plan["lock"] = alpha is not None
+    if cmp_enc and (a.verify if a.verify is not None else a.automatic):
+        print("正在复测对比片 ...", flush=True)
+        _, cmp_path = next(iter(cmp_enc.values()))
+        qc = check_comparison(cmp_path, a.roi, len(files))
+        a.plan["comparison"] = qc
+        print("对比片复测", json.dumps(qc, ensure_ascii=False), flush=True)
+        if qc["status"] in ("帧数异常", "对比片尺寸异常", "无法解码对比片"):
+            raise SystemExit(qc["status"])
+    (outdir / "analysis.json").write_text(
+        json.dumps(a.plan, ensure_ascii=False, indent=2), encoding="utf-8")
     report = [
         f"源目录: {src}",
         f"帧数: {len(files)}",
@@ -1314,6 +1489,8 @@ def cmd_run(a):
             f"{p.name}（{'原图面积滤波' if pm == 'source' else '从成片缩小'}）"
             for pm, (_pr, p) in cmp_enc.items())),
     ]
+    if not moving:
+        report.append("分行补偿: " + ("开启" if rows is not None else "未启用"))
     (outdir / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
     print("\n".join(report))
     print(f"\n完成，全部输出在 {outdir}")
@@ -1325,11 +1502,14 @@ def cmd_probe(a):
     files = list_frames(src)
     if a.limit:
         files = files[:a.limit]
+    if len(files) < 3:
+        raise SystemExit("帧数太少")
+    prepare(files, a)
     if a.mode == "moving":
         reg, shifts, orig_w, orig_h = moving_track(files, a)
 
     else:
-        shifts, orig_w, orig_h, _ = measure(files, a.roi, collect_samples=False)
+        shifts, orig_w, orig_h, _, _ = static_track(files, a, False)
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"分辨率 {orig_w}x{orig_h}  帧数 {len(files)}")
     print(f"dx 范围 [{dxs.min():+.2f},{dxs.max():+.2f}]  dy 范围 [{dys.min():+.2f},{dys.max():+.2f}]")
@@ -1343,23 +1523,21 @@ def cmd_probe(a):
           f"边缘反向错位 ±{0.5*orig_w*abs(np.radians(shifts[:,2])).max():.2f} px")
     print(f"缩放 变化 {100*(shifts[:,3].max()-shifts[:,3].min()):.3f}%")
     if a.mode == "moving":
-        sm = stabilized_path(shifts, a)
-        A_raw = [_A_of(shifts[i], orig_w, orig_h) for i in range(len(files))]
-        A_sm = [_A_of(sm[i], orig_w, orig_h) for i in range(len(files))]
-        Clist = [A_raw[i] @ np.linalg.inv(A_sm[i]) for i in range(len(files))]
+        try:
+            Clist, (cw, ch, x0, y0) = trajectory(shifts, orig_w, orig_h, a, 3840, 2160)
+            print(f"4K 可用裁切 {cw}x{ch} at ({x0},{y0})  占原画幅 {100*cw/orig_w:.1f}%")
+        except SystemExit as e:
+            print(f"4K 不可行：{e}")
+            sm = stabilized_path(shifts, a)
+            Clist = [_A_of(r, orig_w, orig_h) @ np.linalg.inv(_A_of(t, orig_w, orig_h))
+                     for r, t in zip(shifts, sm)]
         cx_, cy_ = (orig_w - 1) / 2.0, (orig_h - 1) / 2.0
         cdx = np.array([C[0, 0] * cx_ + C[0, 1] * cy_ + C[0, 2] - cx_ for C in Clist])
         cdy = np.array([C[1, 0] * cx_ + C[1, 1] * cy_ + C[1, 2] - cy_ for C in Clist])
         print(f"轨迹平滑 {a.smooth} 帧  需修正 dx [{cdx.min():+.1f},{cdx.max():+.1f}]"
               f"  dy [{cdy.min():+.1f},{cdy.max():+.1f}] px")
-        try:
-            cw, ch, x0, y0 = fit_crop(orig_w, orig_h, Clist, 3840, 2160)
-            print(f"4K 可用裁切 {cw}x{ch} at ({x0},{y0})  占原画幅 {100*cw/orig_w:.1f}%")
-        except SystemExit as e:
-            print(f"4K 不可行：{e}")
-    corr, ys, ev = measure_flicker(files, shifts, a.roi, a.defl_sigma, a.defl_limit, strength=a.defl_strength)
-    print(f"相对曝光逐帧变化 σ {np.diff(ys).std():.4f} EV -> "
-          f"{np.diff(ys+ev).std():.4f} EV，最大校正 {np.abs(ev).max():.3f} EV")
+    exposure_plan(files, shifts, a)
+
 
 # ---------------------------------------------------------------- CLI
 def main():
@@ -1369,11 +1547,11 @@ def main():
     def add_common(p):
         p.add_argument("source", type=Path, help="图片序列目录（只读）")
         p.add_argument("--limit", type=int, default=0)
-        p.add_argument("--roi", nargs=4, type=float, default=[0.05, 0.40, 0.95, 0.78],
+        p.add_argument("--roi", nargs=4, type=float, default=None,
                        help="配准用 ROI（归一化 x0 y0 x1 y1），必须落在真实地形上")
-        p.add_argument("--mode", choices=("static", "moving"), default="static",
-                       help="static=固定延时（锚定首帧，可锁山）；moving=移动/航拍延时（链式配准 + 轨迹平滑）")
-        p.add_argument("--smooth", type=float, default=15.0,
+        p.add_argument("--mode", choices=("auto", "static", "moving"), default="auto",
+                       help="auto=抽样识别，证据不足先确认。static=固定延时（锚定首帧，可锁山）；moving=移动/航拍延时（链式配准 + 轨迹平滑）")
+        p.add_argument("--smooth", type=float, default=None,
                        help="moving 模式轨迹低通窗口（帧），越大越稳但越吃画幅")
         p.add_argument("--smooth-rs", type=float, default=0,
                        help="仅 moving：旋转/缩放的单独平滑窗口（帧），0 表示跟 --smooth 一致；"
@@ -1386,11 +1564,10 @@ def main():
                        help="仅 moving：把不匀速的平移走位（走着停一下再走、起步先反飘一下）"
                             "重铺成 smoothstep 匀化曲线，起点终点不动、中段匀速。"
                             "高斯低通滤不掉这种低频顿挫，只能重铺轨迹；代价是多裁几像素")
+        p.add_argument("--row-stabilize", action=argparse.BooleanOptionalAction, default=True,
+                       help="仅固定模式：自动检测分行残差并验证，--no-row-stabilize 仅用全局配准")
         p.add_argument("--reg", default="auto", choices=["auto", "lk", "ecc", "grid"],
-                       help="移动延时配准方式：auto=先自检再选（默认，有明显推近/拉远→链式，"
-                            "否则全画幅 ECC）；grid=区域网格光流 + 稳健相似变换；lk=链式光流+SIFT 锚定；"
-                            "ecc=逐对 ECC 全画幅。云在飘、楼群纹理重复的白天素材用 ecc 最稳，"
-                            "但 ECC 是 euclidean 时不吃缩放，前飞素材会被拉歪")
+                       help="自动选择区域网格光流 grid、链式 lk 或全画幅 ecc，可手动指定")
         p.add_argument("--ecc-motion", default="euclidean", choices=["euclidean", "affine"],
                        help="--reg ecc 的变换模型：euclidean=平移+旋转；affine=再放缩放与切变"
                             "（单向推近/拉远的素材才需要）")
@@ -1405,13 +1582,20 @@ def main():
 
         p.add_argument("--defl-sigma", type=float, default=10.0, help="去闪的高斯核（帧），越大越平滑")
         p.add_argument("--defl-limit", type=float, default=0.5, help="单帧最大校正量（EV）")
-        p.add_argument("--defl-strength", type=float, default=1.0, help="去闪校正强度（0 到 1）")
+        p.add_argument("--defl-strength", type=float, default=None, help="去闪校正强度（0 到 1）")
+
+        p.add_argument("--deflicker", action=argparse.BooleanOptionalAction, default=None,
+                       help="强制开启或关闭去闪，省略时根据跨区域同步亮度波动自动决定")
+
+    inspect = sub.add_parser("inspect", help="快速抽样识别，不生成视频")
+    add_common(inspect)
+    inspect.set_defaults(func=cmd_inspect)
 
     r = sub.add_parser("run", help="出母版 + 对比片")
     add_common(r)
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--width", type=int, default=3840)
-    r.add_argument("--height", type=int, default=2160)
+    r.add_argument("--height", type=int, default=None)
     r.add_argument("--fps", type=float, default=30)
     r.add_argument("--bitrate", default="120M")
     r.add_argument("--level", default="6.2")
@@ -1421,6 +1605,8 @@ def main():
     r.add_argument("--band", nargs=2, type=float, default=None, metavar=("Y0", "Y1"),
                    help="只在该纵向条带内锁帧（0–1，如 0.42 0.50），用于山脊窄、下方云海在流动的素材")
     r.add_argument("--no-compare", action="store_true", help="不生成对比片")
+    r.add_argument("--verify", action=argparse.BooleanOptionalAction, default=None,
+                   help="复测编码后的首条对比片，自动模式默认开启")
     r.add_argument("--compare-hq", action="store_true",
                    help="高质量对比片（65 Mbps 封顶，适合检查细节和微弱闪烁）")
     r.add_argument("--panel-mode", default="source", choices=["source", "resize", "both"],
@@ -1431,8 +1617,6 @@ def main():
     r.add_argument("--review", action="store_true",
                    help="母版之外再压一份 4K 8bit、码率封顶 45 Mbps 的 review 文件。"
                         "120 Mbps 10bit 的母版很多机器/手机解不动，播放掉帧会被误当成抖动")
-    r.add_argument("--deflicker", action="store_true",
-                   help="去亮度闪（区域内跨帧跟踪测光，高斯高频残差限幅校正，另治 R/B 白平衡漂移）")
     r.add_argument("--ffmpeg", default=None)
     r.set_defaults(func=cmd_run)
 
@@ -1441,9 +1625,13 @@ def main():
     p.set_defaults(func=cmd_probe)
 
     a = ap.parse_args()
-    if not 0 <= a.defl_strength <= 1 or a.defl_sigma <= 0 or a.defl_limit < 0:
+    if (a.defl_strength is not None and not 0 <= a.defl_strength <= 1) or a.defl_sigma <= 0 or a.defl_limit < 0:
         ap.error("去闪强度应在 0 到 1 之间，sigma 应大于 0，限幅应非负")
-    x0, y0, x1, y1 = a.roi
+    if a.cmd == "run" and a.no_compare and a.no_master:
+        ap.error("不能同时关闭母版和对比片")
+    if a.limit < 0 or (a.smooth is not None and a.smooth <= 0):
+        ap.error("抽样上限不能为负，平滑窗口必须大于 0")
+    x0, y0, x1, y1 = a.roi or [0, 0, 1, 1]
     if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
         ap.error("--roi 要求 0 <= x0 < x1 <= 1，0 <= y0 < y1 <= 1")
     a.func(a)

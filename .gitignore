@@ -7,3 +7,7 @@ out/
 *.jpg
 *.png
 !docs/*.png
+
+scripts/_raw_engine/
+*.npy
+*.npz

@@ -1,6 +1,14 @@
 # timelapse-stabilizer
 
-输入单个镜头的 8 位图片序列，默认自动判断运动模式和去闪强度。原图只读，输出到新目录。保留 scripts 目录内所有 Python 文件。
+输入单个镜头的 RAW、JPG、PNG、TIFF 序列或完整的线性显影缓存。自动识别输入格式、运动模式和去闪强度。可选一份 look.json 控制整段色彩。原图只读，输出到新目录。
+
+[RAW 显影、缓存复用与调色配置](references/raw.md) · [中性 look.json](references/look.json)
+
+## 按场景过渡的 JPG 参考图
+
+自然、城市、星空采用独立的光线变化指标。自动识别与固定或移动增稳相互独立。支持单帧和多帧同名参考。参见 [使用示例与限制](references/scene.md)。
+
+城市光线进一步自动细分为日转夜、夜转日、集中亮灯、纯夜景及白天城市。集中亮灯附近自动减弱去闪和时域混合，无需提供参考图。多参考图时按城市光线类型调整过渡。详见 [城市亮灯保护](references/scene.md#城市亮灯保护)。
 
 ## 自动识别
 
@@ -34,7 +42,15 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 ## 安装
 
 ```bash
-pip install numpy opencv-python pillow imageio-ffmpeg scipy
+python -m pip install -r requirements.txt
+```
+
+RAW 和 `--look` 使用 [raw-timelapse](https://github.com/RobertYang145635/raw-timelapse) 的显影、测光和调色模块。已配置的本地版可直接使用。首次从 Git 安装时，另需在本技能目录执行以下命令，指向可信的上游本地副本。
+
+```bash
+python -m pip install -r requirements-raw.txt
+python scripts/install_raw.py "D:/工具/raw-timelapse"
+python tests/test_media.py
 ```
 
 ## 用法
@@ -97,7 +113,7 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 ## 输出
 
 - `master-3840x2160-30p.mp4` — 母版
-- `compare-1080p.mp4` — 上下对比片（上=原始零处理，下=处理后）
+- `compare-1080p.mp4` — 上下对比片（上为原片或 RAW 基础显影，下为处理后）
 - `shifts.csv` — 每帧位移
 - `analysis.json` — 选型、裁切及启用复测时的测量结果
 - `exposure.csv` — 去闪开启时的逐帧曝光校正
@@ -120,11 +136,11 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 
 ## 已知限制
 
-- 只吃 8bit 图片序列（JPG/PNG/TIFF）；RAW 需先导出
+- RAW 机型与压缩方式受本地 rawpy/LibRaw 支持范围限制。JPG、PNG 和 TIFF 按 8 位 sRGB 读取
 - 源是 8bit 进 10bit 容器不会变出更多精度，价值在编码端量化空间，天空渐变更难起色带
 - High 10 显卡硬解不了，靠播放器软解或平台转码
 - 掩膜按天际线切，山脊正上方贴着峰顶的云会被轻微抹平
 - 云海当主体时不能默认锁帧，必须 `--band` 或 `--no-lock`；`--band` 对已压到亚像素级的素材收益很小（实测 200 帧：山脊闪烁 −3.9%、锐度 −1.1%）
-- 不处理分区局部退光（日落时山体局部变暗那种），只做全局亮度与 R/B 漂移；分区校正仍需 raw-timelapse 那条线
+- 分区去闪使用固定矩形与羽化。光斑移动、复杂轮廓和明显视差需要逐镜头复核
 - moving 模式不做山体锁帧，山脊自身的 seeing 抖动压不到亚像素；`--smooth` 会吃画幅（合成测试里平滑后只剩 3750×2108，出不了 4K），脚本会直接报可用尺寸
 - 全局相似变换只能减轻滚动快门错位和前飞视差。

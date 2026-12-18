@@ -1,6 +1,7 @@
 """延时素材增稳 + 山体锁定 + 交付编码（H.264 High 10 / MP4 / SDR Rec.709）。
 
 子命令：
+  develop  只显影 RAW，生成可复用的线性 RGB 缓存
   run      完整流程：配准 -> 对齐 -> 山体锁帧 -> 4K 母版 + 1080p 对比片
   inspect  抽样识别运动并给出建议
   probe    全序列测量抖动与亮度，不渲染
@@ -27,8 +28,10 @@ import cv2
 import numpy as np
 
 if __package__:
+    from . import tl_media, scene_grade
     from .recognition import inspect_motion, check_comparison
 else:
+    import tl_media, scene_grade
     from recognition import inspect_motion, check_comparison
 
 try:
@@ -51,6 +54,8 @@ def natural_key(p: Path):
 
 
 def imread_any(path: Path):
+    if isinstance(path, tl_media.Frame):
+        return path.proxy()
     with open(path, "rb") as f:
         buf = np.frombuffer(f.read(), dtype=np.uint8)
     img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
@@ -73,16 +78,12 @@ def bandpass(g, sigma=5.0):
     return np.uint8(np.clip(128.0 + 60.0 * z, 0, 255))
 
 
-def list_frames(src: Path):
-    files = sorted([p for p in src.iterdir()
-                    if p.is_file() and p.suffix.lower() in JPEG_EXT], key=natural_key)
-    if not files:
-        raise SystemExit(f"{src} 里没有找到图片序列")
-    return files
+def open_sequence(a):
+    return tl_media.open_sequence(a, JPEG_EXT, natural_key)
 
 
 # ---------------------------------------------------------------- 阶段1 配准
-def measure(files, roi, collect_samples=True, rows=None):
+def measure(files, roi, collect_samples=True, rows=None, monitor=None):
     """返回 shifts(原始像素), orig_w/h, 以及对齐后的低分辨率样本（用于中值/掩膜）。"""
     ref = None
     pts = None
@@ -95,6 +96,8 @@ def measure(files, roi, collect_samples=True, rows=None):
 
     for i, p in enumerate(files):
         full = imread_any(p)
+        if monitor is not None:
+            monitor.observe(i, full)
         if ref is not None and full.shape[:2] != (orig_h, orig_w):
             raise SystemExit(f"第 {i+1} 帧尺寸与首帧不一致")
         if ref is None:
@@ -305,7 +308,7 @@ def _fill_nan(x):
     return x
 
 
-def measure_chain(files, roi, redetect=30, gate_deg=2.0, gate_scale=0.03, gate_px=40.0):
+def measure_chain(files, roi, redetect=30, gate_deg=2.0, gate_scale=0.03, gate_px=40.0, monitor=None):
     """帧间链式配准，累积出「首帧坐标 -> 第 k 帧坐标」的相似变换参数。
 
     两段式。前飞那种大视差素材，坏步一定会有，关键是别让坏步变成画面上的跳变：
@@ -329,6 +332,8 @@ def measure_chain(files, roi, redetect=30, gate_deg=2.0, gate_scale=0.03, gate_p
 
     for i, p in enumerate(files):
         full = imread_any(p)
+        if monitor is not None:
+            monitor.observe(i, full)
         if prev is None:
             orig_h, orig_w = full.shape[:2]
             k = orig_w / PROXY_W
@@ -445,7 +450,7 @@ def measure_chain(files, roi, redetect=30, gate_deg=2.0, gate_scale=0.03, gate_p
     return np.array(out), orig_w, orig_h
 
 
-def measure_ecc(files, roi, motion="euclidean", min_cc=0.55, redetect=30, verbose=True):
+def measure_ecc(files, roi, motion="euclidean", min_cc=0.55, redetect=30, verbose=True, monitor=None):
     """用「逐对 ECC 全画幅配准」累积轨迹，替代链式 LK 配准。
 
     为什么要有这条：链式 LK + RANSAC 在「云在飘、远处楼群纹理重复」的航拍白天素材上
@@ -473,6 +478,8 @@ def measure_ecc(files, roi, motion="euclidean", min_cc=0.55, redetect=30, verbos
 
     for i, p in enumerate(files):
         full = imread_any(p)
+        if monitor is not None:
+            monitor.observe(i, full)
         if prev is None:
             orig_h, orig_w = full.shape[:2]
             k = orig_w / PROXY_W
@@ -783,6 +790,8 @@ def _lin_to_srgb(x):
 
 
 def _photo_proxy(path, pw):
+    if isinstance(path, tl_media.Frame):
+        return path.photo(pw)
     # JPEG 解码时先缩小，避免把每张全尺寸图读入浮点数组。
     small = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
     if small is None:
@@ -926,12 +935,14 @@ class GridTrackingError(SystemExit):
     """区域光流丢失，可用其他配准器重试。"""
 
 
-def measure_grid(files, roi):
+def measure_grid(files, roi, monitor=None):
     """每帧重新均匀取点，避免长链集中在少数楼顶。每帧只用一张全局变换。"""
     prev = None
     steps, quality = [], []
     for i, path in enumerate(files):
         img = imread_any(path)
+        if monitor is not None:
+            monitor.observe(i, img)
         if prev is None:
             h, w = img.shape[:2]
             k = w/PROXY_W
@@ -1002,8 +1013,10 @@ def inspect_plan(files, a):
 
 
 def cmd_inspect(a):
-    files = list_frames(a.source.resolve())
-    info = inspect_plan(files[:a.limit or None], a)
+    files = open_sequence(a)
+    info = inspect_plan(files, a)
+    info["input"] = a.input_info
+    info["scene"] = scene_grade.analyze(files, a)
     print(json.dumps(info, ensure_ascii=False, indent=2))
 
 
@@ -1020,6 +1033,9 @@ def prepare(files, a):
     if info["selected_mode"] == "uncertain":
         raise SystemExit(f"需要确认拍摄类型（{info['kind']}）。相机是否有意移动？"
                          "固定机位用 --mode static，移动运镜用 --mode moving。")
+    info["input"] = a.input_info
+    info["scene"] = scene_grade.analyze(files, a)
+    print("调色场景", json.dumps(info["scene"], ensure_ascii=False), flush=True)
     a.plan = info
     a.mode = info["selected_mode"]
     a.roi = info["roi"]
@@ -1033,6 +1049,11 @@ def prepare(files, a):
 
 
 def exposure_plan(files, shifts, a):
+    if getattr(a,"city_monitor",None) is not None:
+        a.city_monitor.finish(a)
+    if getattr(a, "grade", None) and a.grade.use_regions:
+        print("run 时按 look.static 在增稳后的画幅测量，跳过自动去闪。")
+        return None
     if a.deflicker is False:
         a.plan.update(deflicker="手动关闭", strength=0.0)
         return None
@@ -1048,6 +1069,9 @@ def exposure_plan(files, shifts, a):
         a.plan["deflicker"] = note
     else:
         a.plan["deflicker"] = "手动指定"
+    if hasattr(a,"light_guard"):
+        corr *= a.light_guard[:,None]
+        ev *= a.light_guard
     a.defl_strength = strength
     a.plan["strength"] = strength
     print(f"去闪 {a.plan['deflicker']}，强度 {strength:.2f}，相对曝光逐帧变化 σ "
@@ -1097,21 +1121,21 @@ def trajectory(shifts, w, h, a, out_w, out_h):
 def moving_track(files, a):
     if a.reg == "grid":
         try:
-            return "grid", *measure_grid(files, a.roi)
+            return "grid", *measure_grid(files, a.roi, monitor=a.city_monitor)
         except GridTrackingError as exc:
             if not a.auto_reg:
                 raise
             print(f"{exc}，自动回退到链式配准", flush=True)
-            return "lk", *measure_chain(files, a.roi, a.redetect)
+            return "lk", *measure_chain(files, a.roi, a.redetect, monitor=a.city_monitor)
     info = inspect_track(files)
     reg = a.reg
     if reg == "ecc":
         print("  配准方式：逐对 ECC 全画幅（吃重复纹理/流云更稳）+ 长基线锚定", flush=True)
         shifts, orig_w, orig_h = measure_ecc(files, a.roi,
                                              motion=getattr(a, "ecc_motion", "euclidean"),
-                                             redetect=a.redetect)
+                                             redetect=a.redetect, monitor=a.city_monitor)
     else:
-        shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect)
+        shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect, monitor=a.city_monitor)
     check_track_against_truth(shifts, info)
     return reg, shifts, orig_w, orig_h
 
@@ -1124,7 +1148,7 @@ def static_track(files, a, collect_samples):
         else:
             from static_rows import RowStabilizer
         rows = RowStabilizer(len(files))
-    shifts, w, h, samples = measure(files, a.roi, collect_samples, rows)
+    shifts, w, h, samples = measure(files, a.roi, collect_samples, rows, monitor=a.city_monitor)
     if rows is not None:
         accepted = sum(check["accepted"] for check in rows.checks)
         print(f"固定镜头分行补偿：{accepted}/{len(rows.checks)} 个窗口通过验证", flush=True)
@@ -1140,13 +1164,10 @@ def cmd_run(a):
     src = a.source.resolve()
     outdir = a.out.resolve()
     if src == outdir or src in outdir.parents:
-        raise SystemExit("输出目录不能放在源素材里，原始 JPG 必须保持原样")
+        raise SystemExit("输出目录不能放在源素材里，原始素材必须保持原样")
 
-    files = list_frames(src)
-    if a.limit:
-        files = files[:a.limit]
-    if len(files) < 3:
-        raise SystemExit("帧数太少")
+    files = open_sequence(a)
+    grade = a.grade
 
     prepare(files, a)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1176,6 +1197,11 @@ def cmd_run(a):
     # 保留实测轨迹用于补偿，只在目标运镜上平滑。
     corr = None
     exposure = exposure_plan(files, shifts, a)
+    if a.city_monitor is not None:
+        np.savetxt(outdir / "city_light.csv",
+                   np.c_[np.arange(len(files)), a.light_guard, a.lock_guard],
+                   delimiter=",", header="frame,deflicker_multiplier,lock_multiplier",
+                   comments="", fmt=["%d","%.6f","%.6f"])
     if exposure is not None:
         corr, yser, evser = exposure
         np.savetxt(outdir / "exposure.csv", np.c_[np.arange(len(files)), yser, evser, corr],
@@ -1256,6 +1282,36 @@ def cmd_run(a):
         mode = f"条带 {a.band[0]:.2f}–{a.band[1]:.2f}" if a.band else "全山体"
         print(f"  掩膜覆盖 {100*alpha.mean():.1f}%（{mode} 锁帧区域）")
 
+    ctr = np.array([(orig_w - 1) / 2.0, (orig_h - 1) / 2.0])
+    Scrop = np.array([[sx, 0, x0], [0, sy, y0], [0, 0, 1]], np.float64)
+    mats = None if Clist is None else [(C @ Scrop)[:2] for C in Clist]
+
+    def frame_matrix(i):
+        """输出像素 -> 第 i 帧源像素的完整相似变换（旋转 + 缩放 + 平移）。"""
+        th = np.radians(float(shifts[i][2]))
+        sc = float(shifts[i][3])
+        R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) * sc
+        A = np.eye(3)
+        A[:2, :2] = R
+        A[:2, 2] = ctr + np.array([shifts[i][0], shifts[i][1]]) - R @ ctr
+        return (A @ Scrop)[:2]
+
+    def align_frame(k, full=None):
+        if full is None:
+            full = files[k].linear()
+        if full.shape[:2] != (orig_h, orig_w):
+            raise SystemExit(f"第 {k} 帧尺寸与首帧不一致")
+        M = mats[k] if mats is not None else frame_matrix(k)
+        if rows is not None:
+            return rows.warp(full, M, Scrop, out_w, out_h, k)
+        return cv2.warpAffine(full, M, (out_w, out_h),
+                              flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_REFLECT_101)
+
+    if grade:
+        grade.prepare(a, outdir, align_frame, corr, out_w, out_h)
+    reference = scene_grade.ReferenceGrade(a, files, outdir) if a.references else None
+
     # 编码器
     ff = ffmpeg_exe(a.ffmpeg)
     master = outdir / f"master-{out_w}x{out_h}-{int(a.fps)}p.mp4"
@@ -1272,7 +1328,7 @@ def cmd_run(a):
     p_master = None
     if not a.no_master:
         p_master = subprocess.Popen([ff, "-y", "-v", "error",
-                                     "-f", "rawvideo", "-pix_fmt", "bgr24",
+                                     "-f", "rawvideo", "-pix_fmt", "bgr48le" if grade else "bgr24",
                                      "-s", f"{out_w}x{out_h}", "-r", str(a.fps), "-i", "-",
                                      "-vf", vf_in] + common_out,
                                     stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1282,7 +1338,7 @@ def cmd_run(a):
     if not a.no_compare:
         f_big, f_small = _font(30), _font(22)
         modes = ["source", "resize"] if a.panel_mode == "both" else [a.panel_mode]
-        if rows is not None and a.panel_mode == "both":
+        if grade or (rows is not None and a.panel_mode == "both"):
             modes = ["resize"]
         for pm in modes:
             if pm == "source" and (alpha is not None or rows is not None):
@@ -1315,39 +1371,24 @@ def cmd_run(a):
     acc = None
     nxt = 0
 
-    ctr = np.array([(orig_w - 1) / 2.0, (orig_h - 1) / 2.0])
-    Scrop = np.array([[sx, 0, x0], [0, sy, y0], [0, 0, 1]], np.float64)
-    mats = None if Clist is None else [(C @ Scrop)[:2] for C in Clist]
-
-    def frame_matrix(i):
-        """输出像素 -> 第 i 帧源像素的完整相似变换（旋转 + 缩放 + 平移）。"""
-        th = np.radians(float(shifts[i][2]))
-        sc = float(shifts[i][3])
-        R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) * sc
-        A = np.eye(3)
-        A[:2, :2] = R
-        A[:2, 2] = ctr + np.array([shifts[i][0], shifts[i][1]]) - R @ ctr
-        return (A @ Scrop)[:2]
-
     def render(k):
-        full = imread_any(files[k])
-        if full.shape[0] != orig_h or full.shape[1] != orig_w:
-            raise SystemExit(f"第 {k} 帧尺寸与首帧不一致")
-        M = mats[k] if mats is not None else frame_matrix(k)
+        full = files[k].linear() if grade else imread_any(files[k])
         preview_only = p_master is None and alpha is None and set(cmp_enc) == {"source"}
-        if rows is not None:
-            aligned = rows.warp(full, M, Scrop, out_w, out_h, k)
-        else:
-            aligned = None if preview_only else cv2.warpAffine(full, M, (out_w, out_h),
-                                     flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                                     borderMode=cv2.BORDER_REFLECT_101)
-        if corr is not None and aligned is not None:
+        aligned = None if preview_only else align_frame(k, full)
+        if grade:
+            aligned = grade.apply(aligned, k)
+            if reference:
+                aligned = reference.apply(aligned, k)
+        elif corr is not None and aligned is not None:
             aligned = apply_ev(aligned, corr[k])
         panels = {}
         if p_cmp:
             # 上栏永远是「原始零处理」：只按同一裁切窗口切、不 warp、不校正
             raw = full[y0:y0 + crop_h, x0:x0 + crop_w]
             panels["raw"] = cv2.resize(raw, (1920, 1080), interpolation=cv2.INTER_AREA)
+            if grade:
+                # The source gets only the fixed base display transform.
+                panels["raw"] = cv2.cvtColor(grade.source_table[panels["raw"]], cv2.COLOR_RGB2BGR)
             if "resize" in cmp_enc:
                 panels["resize"] = panels["raw"]
             if "source" in cmp_enc:
@@ -1376,7 +1417,7 @@ def cmd_run(a):
             f4k, pan = render(nxt)
             q.append((f4k, pan))
             if alpha is not None:
-                acc = f4k.astype(np.uint16) if acc is None else acc + f4k
+                acc = f4k.astype(np.uint32 if grade else np.uint16) if acc is None else acc + f4k
             nxt += 1
 
     for i in range(len(files)):
@@ -1387,7 +1428,9 @@ def cmd_run(a):
             out = center
         else:
             mean = acc.astype(np.float32) / cnt
-            out = np.clip(center.astype(np.float32) * (1 - alpha) + mean * alpha, 0, 255).astype(np.uint8)
+            blend = alpha if a.city_monitor is None else alpha * a.lock_guard[i]
+            out = np.clip(center.astype(np.float32) * (1 - blend) + mean * blend,
+                          0, 65535 if grade else 255).astype(center.dtype)
         if p_master is not None:
             try:
                 p_master.stdin.write(out.tobytes())
@@ -1399,8 +1442,10 @@ def cmd_run(a):
             top = tag_panel(np.ascontiguousarray(raw_panels["raw"]).copy(),
                             "原始素材", f"{i+1:03d} / {len(files)}", f_big, f_small)
             lock_tag = "增稳" if alpha is None else "增稳 + 山体锁定"
-            if corr is not None:
+            if corr is not None or (grade and grade.use_regions and grade.strength > 0):
                 lock_tag = "去闪 + " + lock_tag
+            if grade:
+                lock_tag += " + 调色" if a.look or reference else " + 显影"
             for pm, (proc, _p) in cmp_enc.items():
                 if pm == "resize":
                     bot = cv2.resize(out, (1920, 1080), interpolation=cv2.INTER_AREA)
@@ -1408,6 +1453,8 @@ def cmd_run(a):
                     bot = raw_panels.get("source")
                     if bot is None:
                         bot = cv2.resize(out, (1920, 1080), interpolation=cv2.INTER_AREA)
+                if grade:
+                    bot = cv2.convertScaleAbs(bot, alpha=1 / 257)
                 bot = tag_panel(np.ascontiguousarray(bot), lock_tag,
                                 f"{i+1:03d} / {len(files)}", f_big, f_small)
                 stack = np.vstack([top, bot])
@@ -1420,7 +1467,7 @@ def cmd_run(a):
         while q and (nxt - len(q)) < (i + 1 - half):
             old = q.popleft()
             if alpha is not None:
-                acc = acc - old[0].astype(np.uint16)
+                acc = acc - old[0]
 
         if (i + 1) % 30 == 0 or i + 1 == len(files):
             print(f"  渲染 {i+1}/{len(files)}", flush=True)
@@ -1483,12 +1530,18 @@ def cmd_run(a):
         f"（已按相似变换全量补偿）",
         f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
         + ("" if alpha is None or not a.band else f"（仅条带 y {a.band[0]:.2f}–{a.band[1]:.2f}）"),
-        "去闪: " + ("关闭" if corr is None else
+        "去闪: " + (f"按 look.static 测光，强度 {grade.strength}" if grade and grade.use_regions else
+                   "关闭" if corr is None else
                    f"开（强度 {a.defl_strength}，σ {a.defl_sigma} 帧，限幅 ±{a.defl_limit} EV，最大校正 {np.abs(evser).max():.3f} EV）"),
         f"对比片: " + ("无" if not p_cmp else "、".join(
             f"{p.name}（{'原图面积滤波' if pm == 'source' else '从成片缩小'}）"
             for pm, (_pr, p) in cmp_enc.items())),
     ]
+    if grade:
+        report.append(f"输入 {a.input_info['type']}，线性 RGB 调色，SDR 曲线 {a.plan['grade']['curve']}")
+    if a.city_monitor is not None:
+        city = a.plan["scene"]["city"]
+        report.append(f"城市光线 {city['label']}，亮灯保护峰值帧 {[e['peak'] for e in city['events']]}")
     if not moving:
         report.append("分行补偿: " + ("开启" if rows is not None else "未启用"))
     (outdir / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
@@ -1499,11 +1552,7 @@ def cmd_run(a):
 # ---------------------------------------------------------------- probe
 def cmd_probe(a):
     src = a.source.resolve()
-    files = list_frames(src)
-    if a.limit:
-        files = files[:a.limit]
-    if len(files) < 3:
-        raise SystemExit("帧数太少")
+    files = open_sequence(a)
     prepare(files, a)
     if a.mode == "moving":
         reg, shifts, orig_w, orig_h = moving_track(files, a)
@@ -1546,6 +1595,10 @@ def main():
 
     def add_common(p):
         p.add_argument("source", type=Path, help="图片序列目录（只读）")
+        tl_media.add_input(p)
+        p.add_argument("--scene", default="auto", choices=("auto","nature","city","stars","neutral"),
+                       help="参考图过渡策略，自动识别、自然、城市、星空或按时间平滑")
+        p.add_argument("--references", type=Path, help="与原片同名的调色 JPG 或其独立目录")
         p.add_argument("--limit", type=int, default=0)
         p.add_argument("--roi", nargs=4, type=float, default=None,
                        help="配准用 ROI（归一化 x0 y0 x1 y1），必须落在真实地形上")
@@ -1587,6 +1640,16 @@ def main():
         p.add_argument("--deflicker", action=argparse.BooleanOptionalAction, default=None,
                        help="强制开启或关闭去闪，省略时根据跨区域同步亮度波动自动决定")
 
+    d = sub.add_parser("develop", help="RAW 显影到可复用的线性缓存，不输出视频")
+    d.add_argument("source", type=Path)
+    d.add_argument("--out", type=Path, required=True)
+    d.add_argument("--limit", type=int, default=0)
+    d.add_argument("--width", dest="raw_width", type=int, default=0, help="缓存宽度，默认原始分辨率")
+    d.add_argument("--align", nargs=4, type=float, help="可选上游预配准静止区域，常规增稳请省略")
+    d.add_argument("--margin", type=float, help="预配准预留边距，每边小于 0.25")
+    tl_media.add_input(d)
+    d.set_defaults(input="raw", func=open_sequence)
+
     inspect = sub.add_parser("inspect", help="快速抽样识别，不生成视频")
     add_common(inspect)
     inspect.set_defaults(func=cmd_inspect)
@@ -1594,9 +1657,10 @@ def main():
     r = sub.add_parser("run", help="出母版 + 对比片")
     add_common(r)
     r.add_argument("--out", type=Path, required=True)
+    r.add_argument("--raw-width", type=int, default=0, help="RAW 中间缓存宽度，默认保留原始分辨率")
     r.add_argument("--width", type=int, default=3840)
     r.add_argument("--height", type=int, default=None)
-    r.add_argument("--fps", type=float, default=30)
+    r.add_argument("--fps", type=float, help="默认取 look.fps，未配置时 30")
     r.add_argument("--bitrate", default="120M")
     r.add_argument("--level", default="6.2")
     r.add_argument("--preset", default="medium")
@@ -1625,6 +1689,10 @@ def main():
     p.set_defaults(func=cmd_probe)
 
     a = ap.parse_args()
+    if a.limit < 0 or getattr(a, "raw_width", 0) < 0:
+        ap.error("帧数和显影宽度应非负")
+    if a.cmd == "develop":
+        return a.func(a)
     if (a.defl_strength is not None and not 0 <= a.defl_strength <= 1) or a.defl_sigma <= 0 or a.defl_limit < 0:
         ap.error("去闪强度应在 0 到 1 之间，sigma 应大于 0，限幅应非负")
     if a.cmd == "run" and a.no_compare and a.no_master:
@@ -1638,4 +1706,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise SystemExit(f"处理失败，{exc}") from exc

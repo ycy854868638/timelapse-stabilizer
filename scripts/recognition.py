@@ -6,6 +6,10 @@ import numpy as np
 
 
 def _gray(path):
+    if hasattr(path, "proxy"):
+        img = cv2.cvtColor(path.proxy(960), cv2.COLOR_BGR2GRAY)
+        h, w = img.shape
+        return cv2.resize(img, (960, round(h*960/w)), interpolation=cv2.INTER_LINEAR)
     img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_4)
     if img is None:
         raise ValueError(f"无法解码 {path}")

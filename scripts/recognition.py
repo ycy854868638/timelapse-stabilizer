@@ -44,8 +44,8 @@ def _pair(a, b, roi):
     kw = dict(winSize=(25,25), maxLevel=4)
     q, ok, _ = cv2.calcOpticalFlowPyrLK(a, b, pts, None, **kw)
     back, rev, _ = cv2.calcOpticalFlowPyrLK(b, a, q, None, **kw)
-    valid = (ok & rev).ravel().astype(bool) & (np.linalg.norm(back-pts, axis=2).ravel() < 1)
-    p, q = pts[valid,0], q[valid,0]
+    valid = (ok & rev).ravel().astype(bool) & (np.linalg.norm(back.reshape(-1,2)-pts.reshape(-1,2), axis=1) < 1)
+    p, q = pts.reshape(-1,2)[valid], q.reshape(-1,2)[valid]
     if len(p) < 24:
         return None
     A, good = cv2.estimateAffinePartial2D(p, q, method=cv2.RANSAC,
@@ -103,7 +103,7 @@ def inspect_motion(files, roi=None):
     if any(g.shape != frames[0].shape for g in frames):
         raise ValueError("抽样帧宽高比不一致，请先分段")
     roi = list(roi) if roi is not None else _region(frames)
-    result = dict(mode="uncertain", kind="跟踪依据不足", frames=n, samples=len(idx), roi=roi)
+    result = dict(mode="uncertain", kind="跟踪依据不足", frames=n, samples=len(idx), sample_indices=idx.tolist(), roi=roi)
     if n < 8:
         return dict(result, kind="少于 8 帧")
     pairs = [_pair(a,b,roi) for a,b in zip(frames,frames[1:])]
@@ -207,4 +207,6 @@ def check_comparison(path, roi, expected):
         warnings.append("检查跟踪区域和运动类型")
     if after["flicker_ev"] > before["flicker_ev"]*1.1 + 0.0005:
         warnings.append("复核去闪强度和编码质量")
-    return dict(result, status="，".join(warnings) or "已测量")
+    result["delta"] = {key:round(after[key]-before[key],6) for key in before}
+    status = "无改善" if after["jitter_px"]>=before["jitter_px"] else "已测量"
+    return dict(result, status="，".join(warnings) or status)

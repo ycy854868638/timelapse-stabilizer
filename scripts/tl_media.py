@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import csv
+import re
+import shutil
+import time
 import json
 import sys
 from contextlib import contextmanager
@@ -10,6 +13,11 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
+
+if __package__:
+    from . import runlog, cache_guard
+else:
+    import runlog, cache_guard
 
 RAW_EXT = set("3fr arw cr2 cr3 dng erf fff iiq kdc mef mos mrw nef nrw orf pef raf raw rw2 rwl sr2 srf srw x3f".split())
 
@@ -43,6 +51,9 @@ def decoding(source):
 
 
 def add_input(p):
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--log-dir", type=Path, help="独立 JSONL 日志目录，默认 ~/.timelapse-stabilizer/logs")
+    group.add_argument("--no-log", action="store_true", help="关闭本次结构化日志")
     p.add_argument("--input", choices=("auto", "raw", "jpg", "linear"), default="auto",
                    help="同名 RAW+JPG 默认用 RAW。linear 读取带 cache.json 的显影目录。")
     p.add_argument("--raw-ext", help="只取指定 RAW 扩展名，例如 NEF")
@@ -70,6 +81,8 @@ def select(a, image_ext, key):
     marker = root / "cache.json"
     if root.name == "linear" and (root.parent / "cache.json").is_file():
         marker = root.parent / "cache.json"
+    if (a.input=="linear" and not marker.is_file() and (root/"develop"/"cache.json").is_file()):
+        marker = root/"develop"/"cache.json"
     kind = a.input
     if a.raw_ext:
         ext = a.raw_ext.lower().lstrip(".")
@@ -86,7 +99,11 @@ def select(a, image_ext, key):
                 raise ValueError("RAW 和图片未配对，请分镜头存放或指定 --input raw / --input jpg")
         kind = "linear" if marker.is_file() else "raw" if raw else "jpg"
     if kind == "linear":
-        return kind, cache_frames(marker, a.limit)
+        return kind, cache_frames(marker, a.limit, a)
+    if getattr(a,"cache_source",None) is not None or getattr(a,"allow_cache_mismatch",False):
+        raise ValueError("缓存复用参数仅用于显影缓存")
+    if a.cmd!="develop" and (getattr(a,"margin",None) is not None or getattr(a,"align",None) is not None):
+        raise ValueError("仅 develop 可预配准原片，其余入口的 --margin 和 --align 仅核对缓存")
     if kind == "raw":
         if len({f.suffix.lower() for f in raw}) > 1:
             raise ValueError("找到多种 RAW 文件，请用 --raw-ext 选择一种")
@@ -98,7 +115,7 @@ def select(a, image_ext, key):
     return kind, files[:a.limit or None]
 
 
-def cache_frames(marker, limit):
+def cache_frames(marker, limit, a=None):
     if not marker.is_file():
         raise ValueError("缺少上游 cache.json，无法确认线性 RGB")
     info = read_config(marker)
@@ -110,14 +127,22 @@ def cache_frames(marker, limit):
             or not all(type(v) is int and v > 0 for v in size)):
         raise ValueError("需要上游 develop 的线性 sRGB uint16 RGB 缓存")
     files = sorted((root / "linear").glob("*.npy"))
+    if not files:
+        raise ValueError("该目录显影缓存已回收或帧文件缺失（cache.json 仍在），请改用 RAW 原片目录，去掉 --input linear 重新显影到新目录")
+    if limit and limit>count:
+        raise ValueError("显影缓存帧数少于 --limit，请重新显影")
     if len(files) != count or any(p.name != f"{i:06d}.npy" for i, p in enumerate(files)):
         raise ValueError("缓存数量或编号不完整，请重新显影到新目录")
     with (root / "registration.csv").open(encoding="utf-8-sig", newline="") as f:
         rows = csv.DictReader(f)
         if not rows.fieldnames or rows.fieldnames[:2] != ["index", "file"]:
             raise ValueError("registration.csv 表头异常")
-        if [row.get("index") for row in rows] != [str(i) for i in range(count)]:
+        records = list(rows)
+        if [row.get("index") for row in records] != [str(i) for i in range(count)]:
             raise ValueError("registration.csv 与缓存序号不一致")
+    state = cache_guard.verify(info,[r["file"] for r in records],RAW_EXT,a)
+    if a is not None:
+        a.cache_state = state
     subset = files[:limit or None]
     for path in subset:
         z = np.load(path, mmap_mode="r", allow_pickle=False)
@@ -126,6 +151,7 @@ def cache_frames(marker, limit):
     return subset
 
 
+@runlog.traced("develop")
 def develop(a, paths, dest, wb):
     if dest == a.source.resolve() or a.source.resolve() in dest.parents:
         raise ValueError("显影目录必须在原始素材之外")
@@ -141,11 +167,48 @@ def develop(a, paths, dest, wb):
         raise ValueError("--margin 需要在 [0, 0.25) 范围内")
     opts = SimpleNamespace(out=dest, wb=wb, width=a.raw_width, start=0, stride=1,
                            margin=(.015 if align else 0.) if margin is None else margin, align=align)
+    extension = getattr(a,"raw_ext",None)
+    extension = extension.lower().lstrip(".") if extension else None
+    accepted = {extension} if extension else RAW_EXT
+    original,snapshot = cache_guard.inventory(a.source.resolve(),accepted)
+    if original[:a.limit or None]!=paths:
+        raise ValueError("原片列表已变化，请重新选择序列")
+    started = time.monotonic()
     dest.mkdir(parents=True, exist_ok=False)
     # The upstream develop command writes cache.json only after the last frame.
     with decoding(a.source):
-        seq.cache(opts, paths)
-    return cache_frames(dest / "cache.json", 0)
+        try:
+            seq.cache(opts, paths)
+        except ValueError as exc:
+            budget = re.fullmatch(r"Need about ([0-9.]+) GB for cache",str(exc))
+            if not budget:
+                raise
+            required = float(budget.group(1))*1.02
+            free = shutil.disk_usage(dest).free/1e9
+            flag = "--width" if a.cmd=="develop" else "--raw-width"
+            raise ValueError(f"显影缓存含预留约需 {required:.2f} GB / 可用 {free:.2f} GB / "
+                             f"缺口约 {max(0.,required-free):.2f} GB。可用 {flag} 降采样，"
+                             "或检查旧 develop 缓存后释放空间，重试时请选择新目录。") from exc
+    marker = dest/"cache.json"
+    meta = read_config(marker)
+    meta["fingerprint"] = cache_guard.seal(meta,snapshot,extension,a.limit)
+    meta["develop_seconds"] = round(time.monotonic()-started,3)
+    staged = dest/"cache.pending.json"
+    # Clean up only the temporary metadata file created by this invocation.
+    pending = staged.open("x",encoding="utf8")
+    try:
+        with pending as f:
+            json.dump(meta,f,ensure_ascii=False,indent=2,allow_nan=False)
+        staged.replace(marker)
+    finally:
+        try:
+            if staged.exists():
+                staged.unlink()
+        except OSError:
+            runlog.event("warning",artifact="cache",reason="io_error")
+    frames = cache_frames(marker, 0)
+    runlog.event("result",artifact="cache",frames=len(frames))
+    return frames
 
 
 def srgb_table(n):
@@ -289,14 +352,27 @@ class Grade:
 
 def open_sequence(a, image_ext, key):
     kind, paths = select(a, image_ext, key)
+    runlog.event("input",kind=kind,frames=len(paths),raw_width=getattr(a,"raw_width",0))
     a.input_info = {"type": kind, "count": len(paths), "extension": paths[0].suffix.lower()}
+    if kind=="raw" and getattr(a,"references",None):
+        sidecars={p.stem.casefold() for p in paths[0].parent.iterdir()
+                  if p.is_file() and p.suffix.casefold()==".xmp"}
+        count=sum(p.stem.casefold() in sidecars for p in paths)
+        a.input_info["xmp"]={"matched":count,"total":len(paths),"applied":False}
+        print(f"发现 {count}/{len(paths)} 张 RAW 有同名 XMP。当前版本不应用 Adobe 参数；"
+              "如需保留 Lightroom 调色，请在 Classic 选中 RAW 按 Ctrl+S，"
+              "保留同名 XMP 和可能生成的 ACR。参考图仿色继续运行。",flush=True)
     if a.cmd != "develop" and len(paths) < 3:
         raise ValueError("帧数太少，至少需要 3 帧")
     c = read_config(a.look)
+    if "_reference_audit" in c:
+        c.pop("_reference_audit")
+        if not getattr(a,"references",None):
+            print("此 look 只复用基础参数，复现仿色请同时提供 --references",file=sys.stderr)
     wb = a.wb if a.wb is not None else c.get("wb")
     if a.wb is not None:
         c["wb"] = a.wb
-    if kind != "raw" and (a.wb or getattr(a, "raw_width", 0)):
+    if (kind=="jpg" and a.wb) or (kind!="raw" and getattr(a,"raw_width",0)):
         raise ValueError("--wb 和 --raw-width 仅用于 RAW 显影")
     if wb is not None and (not isinstance(wb, list) or len(wb) != 4 or
                            not all(type(v) in (float, int) and np.isfinite(v) and v > 0 for v in wb)):
@@ -309,6 +385,14 @@ def open_sequence(a, image_ext, key):
         dest = a.out.resolve()
         develop(a, paths, dest, wb)
         print(f"显影完成，共 {len(paths)} 帧，可复用 {dest}")
+        try:
+            size = sum(p.stat().st_size for p in (dest/"linear").glob("*.npy"))
+            seconds = read_config(dest/"cache.json")["develop_seconds"]
+            runlog.event("result",artifact="cache",cache_bytes=size,rebuild_seconds=seconds)
+            if size>=2**30:
+                print(f"显影缓存 {size/2**30:.2f} GiB，本次显影耗时 {seconds/60:.1f} 分钟。可保留供二次调色。")
+        except OSError:
+            runlog.event("warning",artifact="cache",reason="io_error")
         return
     if a.cmd == "run":
         if a.fps is None:
@@ -319,11 +403,6 @@ def open_sequence(a, image_ext, key):
     if a.references:
         if c.get("crop"):
             raise ValueError("参考图匹配需要原构图，请去掉 look.crop")
-        if __package__:
-            from .scene_grade import match
-        else:
-            from scene_grade import match
-        a.matches = match(a.references, paths, kind)
     if kind == "jpg" and not a.look and not a.references:
         return paths
     if a.cmd == "run" and a.out.exists() and any(a.out.iterdir()):
@@ -332,6 +411,18 @@ def open_sequence(a, image_ext, key):
         a.grade = Grade(a, c, len(paths), kind == "jpg")
     except (TypeError, IndexError, KeyError, AttributeError) as exc:
         raise ValueError(f"请检查 look 参数的格式和数组长度。{exc}") from exc
+    if a.references:
+        preview_wb = wb
+        if kind == "raw":
+            with decoding(paths[0]) as rawpy, rawpy.imread(str(paths[0])) as raw:
+                preview_wb = engine()[0].wb_values(raw, wb)
+        with runlog.stage("preflight"):
+            if __package__:
+                from .reference_match import resolve
+            else:
+                from reference_match import resolve
+            resolve(a,paths,kind,lambda i: Frame(paths[i],kind,preview_wb,None).linear())
+            runlog.event("references",count=len(a.matches))
     if kind == "raw" and a.cmd == "run":
         dest = a.out.resolve() / "develop"
         paths = develop(a, paths, dest, wb)
@@ -344,7 +435,13 @@ def open_sequence(a, image_ext, key):
     if kind == "linear":
         meta = read_config(paths[0].parent.parent / "cache.json")
         if wb is not None and (not meta.get("wb") or not np.allclose(meta["wb"], wb)):
-            raise ValueError("显影缓存的白平衡与 look 不同，请从原片重新显影")
+            if not getattr(a,"allow_cache_mismatch",False):
+                raise ValueError("显影缓存的白平衡与 look 不同，请从原片重新显影")
+            a.cache_state = "override"
+            runlog.event("warning",artifact="cache",mismatch=True)
+            print("警告，保留缓存内白平衡，显影后无法更改。",file=sys.stderr)
+        a.input_info["cache_state"] = getattr(a,"cache_state","verified")
+        print(f"缓存白平衡 {meta.get('wb')}，边距 {meta.get('margin')}，对齐区域 {meta.get('align')}",file=sys.stderr)
         a.input_info.update(wb=meta.get("wb"), prealigned=bool(meta.get("align")), size=meta["size"])
         if meta.get("align"):
             print("此缓存显影时已预配准，运动识别只反映剩余位移。移动镜头请使用未预配准的原片。", file=sys.stderr)

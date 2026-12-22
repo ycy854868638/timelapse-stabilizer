@@ -53,6 +53,15 @@ class CityTests(unittest.TestCase):
         self.assertEqual(guard[1],1)
         self.assertLess(np.abs(np.diff(guard)).max(),.12)
 
+    def test_gradual(self):
+        obs = np.zeros((240,182))
+        obs[:,-2:] = [54,28]
+        self.assertEqual(city.detect(obs),[])
+        obs[:,:12] = np.clip((np.arange(240)-130)/45,0,1)[:,None]*.045
+        events = city.detect(obs)
+        self.assertTrue(any(130<=e["peak"]<=175 and e.get("type")=="gradual" for e in events))
+        self.assertLess(city.protection(len(obs),events).min(),1.)
+
     def test_clock(self):
         ids = np.arange(100)
         tr = np.zeros((100,12))

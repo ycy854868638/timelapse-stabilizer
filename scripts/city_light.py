@@ -21,19 +21,77 @@ LABELS = {"dusk":"日转夜", "dawn":"夜转日", "switch_on":"集中亮灯",
           "night":"纯夜景", "day":"白天城市"}
 
 
+def trend(track):
+    k = max(1,len(track)//6)
+    changes = np.median(track[-k:],axis=0)-np.median(track[:k],axis=0)
+    return {key:float(changes[i]) for key,i in (("sky",2),("street",3),("lamps",9))}
+
+
 def baseline(track):
     """Infer the ambient trend separately from the local lighting event."""
-    k = max(1, len(track)//6)
-    start = np.median(track[:k], axis=0)
-    end = np.median(track[-k:], axis=0)
-    sky, street = (end-start)[2:4]
-    lamps = end[9]-start[9]
+    changes = trend(track)
+    sky,street,lamps = changes["sky"],changes["street"],changes["lamps"]
     # A camera ramp can keep the sky nearly constant around sunrise.
     if sky <= -24 or (sky <= -5 and street < -7 and lamps > .0015):
         return "dusk"
     if sky >= 24 or (sky >= 4 and street > 7 and lamps < -.0015):
         return "dawn"
     return "night" if np.median(track[:,2]) < 88 else "day"
+
+
+def gradual(observations,moving):
+    """Persistent local increases must outpace the surrounding ambient ramp."""
+    n = len(observations)
+    if n<32:
+        return []
+    light = median_filter(observations[:,:-2],size=(5,1),mode="nearest")
+    ambient = observations[:,-2:]
+    candidates = []
+    for span in sorted({max(16,n//10),max(24,n//4)}):
+        width = max(3,span//8)
+        for left in range(0,n-span+1,max(1,width//2)):
+            right = left+span
+            # Eight robust time bins reduce noise from individual headlights.
+            levels = np.stack([np.median(part,axis=0) for part in np.array_split(light[left:right],8)])
+            delta = levels[-1]-levels[0]
+            step = np.diff(levels,axis=0)
+            on = ((delta>(.025 if moving else .012)) &
+                  (step.min(0)>-.24*delta) &
+                  (step.max(0)<.78*delta) &
+                  ((step>.045*delta).sum(0)>=3) &
+                  (levels[-2]>levels[0]+.55*delta))
+            if on.sum()<(9 if moving else 4):
+                continue
+            strength = float(np.sort(delta[on])[-16:].sum())
+            if strength < (.45 if moving else .13):
+                continue
+            change = np.median(ambient[right-width:right],0)-np.median(ambient[left:left+width],0)
+            if min(change)>4 or (moving and np.maximum(-delta,0).sum()>.55*delta[on].sum()):
+                continue
+            # Uniform full-length ramps belong to ambient, not a switch event.
+            signal = light[:,on].mean(1)
+            before = signal[max(0,left-span):left]
+            after = signal[right:right+span]
+            gain = float(delta[on].mean())
+            outside = []
+            if len(before)>=width:
+                outside.append((levels[0,on].mean()-np.median(before[:width]))*span/len(before))
+            if len(after)>=width:
+                outside.append((np.median(after[-width:])-levels[-1,on].mean())*span/len(after))
+            if not outside or gain<=1.5*max(0,float(np.mean(outside))):
+                continue
+            if len(after)>=width and np.median(after[:width])<levels[0,on].mean()+.65*gain:
+                continue
+            growth = np.diff(levels[:,on].mean(1))
+            active = np.flatnonzero(growth>.06*gain)
+            if not len(active):
+                continue
+            start = left+int(active[0]*span/8)
+            end = min(n-1,left+int((active[-1]+2)*span/8))
+            peak = left+round((int(growth.argmax())+1)*span/8)
+            candidates.append(dict(start=start,end=end,peak=peak,tiles=int(on.sum()),
+                                   score=round(strength,5),type="gradual"))
+    return sorted(candidates,key=lambda e:e["score"],reverse=True)
 
 
 def detect(observations, moving=False):
@@ -81,7 +139,10 @@ def detect(observations, moving=False):
             event["end"] = i
             if score > event["score"]:
                 event.update(peak=i, tiles=tiles, score=round(score,4))
-    return events
+    for ramp in gradual(observations,moving):
+        if not any(ramp["start"]<=e["end"]+w and ramp["end"]>=e["start"]-w for e in events):
+            events.append(ramp)
+    return sorted(events,key=lambda e:e["peak"])
 
 
 def describe(track, observations, ids, moving=False):
@@ -91,7 +152,9 @@ def describe(track, observations, ids, moving=False):
         for key in ("start","peak","end"):
             event[key] = int(ids[event[key]])
     kind = "switch_on" if events else ambient
+    note = "" if events else "未检测到集中亮灯，按环境趋势处理"
     return dict(kind=kind, label=LABELS[kind], ambient=ambient, events=events,
+                delta=trend(track),note=note,
                 evaluated_frames=len(ids))
 
 
@@ -144,7 +207,16 @@ class Monitor:
             raise ValueError("城市测光缺少源帧")
         n = len(self.rows)
         city = describe(a.light_track[1],self.rows,np.arange(n),a.mode=="moving")
+        ids,track=a.light_track
+        sampled=describe(track,self.rows[ids],ids,a.mode=="moving")
+        city["sampled_kind"]=sampled["kind"]
+        city["sampled_peaks"]=[e["peak"] for e in sampled["events"]]
+        city["sampling_disagreement"]=sampled["kind"]!=city["kind"]
+        if city["sampling_disagreement"]:
+            print("城市抽样与逐帧判断不同，采用逐帧结果；请复核亮灯事件",flush=True)
         a.plan["scene"]["city"] = city
+        if city["note"]:
+            print(city["note"],flush=True)
         sigma = a.grade.config.get("sigma",5) if a.grade and a.grade.use_regions else a.defl_sigma
         a.light_guard = protection(n,city["events"],sigma)
         a.lock_guard = protection(n,city["events"],2,getattr(a,"win",0)//2)

@@ -76,10 +76,14 @@ class Pipeline(unittest.TestCase):
 
     def run_case(self, source, name, *opts):
         out = self.home / name
-        sinks, _ = self.command("run", source, "--out", out, "--width", 480,
+        sinks, text = self.command("run", source, "--out", out, "--width", 480,
                                 "--height", 270, "--no-verify", *opts)
         self.assertEqual(sinks[0].frames, 12)
         info = media.read_config(out / "analysis.json")
+        report = (out/"report.txt").read_text(encoding="utf8")
+        self.assertTrue(text.endswith(report))
+        for heading in ("【已生效】","【未生效】","【需要你处理】"):
+            self.assertIn(heading,report)
         return out, info, sinks[0]
 
     def test_direct_raw(self):
@@ -179,6 +183,9 @@ class Pipeline(unittest.TestCase):
         with np.load(out/"reference_grade.npz") as data:
             self.assertTrue(np.all(np.diff(data["phase"])>=0))
             np.testing.assert_array_equal(data["phase"][[0,5,11]], [0,1,2])
+            self.assertEqual(data["cubes"].shape,(3,33,33,33,3))
+            self.assertTrue(np.isfinite(data["cubes"]).all())
+            self.assertLess(data["cubes"][0,14,14,14,0],.415)
             self.assertLess(data["tables"][0,0,25000],23000)
             self.assertGreater(data["tables"][2,0,25000],25000)
         out, info, sink = self.run_case(self.raw,"refs-raw","--references",refs/"Frame1.jpg",

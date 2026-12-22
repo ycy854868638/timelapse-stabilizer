@@ -6,7 +6,7 @@
 
 ## 按场景过渡的 JPG 参考图
 
-自然、城市、星空采用独立的光线变化指标。自动识别与固定或移动增稳相互独立。支持单帧和多帧同名参考。参见 [使用示例与限制](references/scene.md)。
+自然、城市、星空采用独立的光线变化指标。自动识别与固定或移动增稳相互独立。单张参考允许改名，多张参考支持文件名、帧号、拍摄时间或显式指定。参见 [使用示例与限制](references/scene.md)。
 
 城市光线进一步自动细分为日转夜、夜转日、集中亮灯、纯夜景及白天城市。集中亮灯附近自动减弱去闪和时域混合，无需提供参考图。多参考图时按城市光线类型调整过渡。详见 [城市亮灯保护](references/scene.md#城市亮灯保护)。
 
@@ -144,3 +144,43 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 - 分区去闪使用固定矩形与羽化。光斑移动、复杂轮廓和明显视差需要逐镜头复核
 - moving 模式不做山体锁帧，山脊自身的 seeing 抖动压不到亚像素；`--smooth` 会吃画幅（合成测试里平滑后只剩 3750×2108，出不了 4K），脚本会直接报可用尺寸
 - 全局相似变换只能减轻滚动快门错位和前飞视差。
+
+## review-v11-revised
+
+增加参考帧驱动的局部明暗细节调整，保留原始纹理。调整量通过留出样本筛选，实际效果待验收。
+
+## review-v11-fixed
+
+本版调整仿色偏差、母版量化抖动与移动画幅边界，增加 XMP 保存提示。效果待实拍验收。
+
+## review-v10-fixed
+
+合并 V9 参考图与报告需求和 V10 对 V8 的复核整改。普通 run 请用全新独立输出目录。report.txt 和控制台结尾按已生效、未生效、需要你处理分组，完整列表见 analysis.json 的 delivery_summary。未发布母版不计为有效交付。配置或缓存被拒时在安全位置单独记录诊断，原输出不覆盖。异常报告不授权回收。
+
+    python scripts/timelapse.py inspect "D:/素材/镜头01" --references "D:/参考/改名.jpg"
+    python scripts/timelapse.py inspect "D:/素材/镜头01" --references "D:/参考/首尾" --ref-at first,last
+
+单张风格参考无法确认同机位时应复核色偏。核查 reference.frames，逐张区分解码母版、编码前抽样和不可比图像。对不上构图时不做逐像素拟合。完整口径见 [参考图调色](references/scene.md)。
+
+大幅转向时多条端点估计可能同时偏低。trusted=false 时请人工复核地景，报告中的轨迹值和估计值都不能当作独立真值。本版保留原移动配准算法。固定星空地景的实测与抽样跨度均小于 5 像素时不报百分比。
+
+用 python scripts/timelapse.py --version 核对版本。自动移动模式在 960 宽代理上抽取最多 7 对相邻帧，以区域角点拟合作对照，比较 Grid 和 ECC 在中心与四个分区的位移偏差。至少一半抽样且覆盖七成有效对照、中位偏差不超过 25% 才参与选择。最终首末互配按原图中心计算，以相互一致的唯一多数估计复核，冲突无多数时保留人工复核标志，可信偏差超过 25% 则在编码前退出。星空地景跨度另按 1920 宽抽样比较。单次自检无法证明全程无漂移。
+
+参考图转到 sRGB 后只对拟合样本做画幅对齐。480 像素宽样本拟合分位数基础曲线与 33³ 三维色表，不能还原任意局部蒙版。复测告警返回非零，保留诊断和未发布文件。
+
+实拍回归由豆包设置 TIMELAPSE_REVIEW_ROOT 为新输出父目录，再运行 python tests/test_review_v3.py -v。按版本、机位、帧数和场景定位 02、06 默认未仿色完整输出。多份候选可设 TIMELAPSE_REVIEW_02 和 TIMELAPSE_REVIEW_06 指定子目录。未设置时跳过两项实拍检查，跳过不算验收通过。母版规格另查实际码流。
+
+过曝扩展仍冻结。普通 run 不加载局部压光模块，移动核对及显式仿色有独立更新。仅在用户明确要求局部压光时使用 run --deblow、指定 --deblow-region 或调用独立 deblow，详见 SKILL.md。
+
+豆包用新建的 D 盘本轮输出父目录 作为 TIMELAPSE_REVIEW_ROOT，保留 02 和 06 默认未仿色结果。TIMELAPSE_V5_CORE 指向包含 core_v5/scripts 的解包父目录，按交接清单逐个模块执行单测，冻结期只核查过曝默认关闭，不运行过曝功能用例。缺少快照时只检查内部旁路，不能证明与扩展前逐位一致。另行复测 04 集中亮灯保护与 05，指标无改善不得记作通过。
+
+新显影缓存复用前检查来源、显影参数和记录。clean --out 指向完整 RAW 输出，clean --root 扫描一级输出目录。默认仅预览，--yes 才回收。详见 references/raw.md。
+
+普通成片成功发布后，由 Skill 说明缓存大小并询问定稿选择。命令行本身不阻塞等待。以下命令仅针对同一交付目录，选择其一。
+
+    python scripts/timelapse.py finalize --out "D:/交付/镜头01"
+    python scripts/timelapse.py finalize --out "D:/交付/镜头01" --decision adjust
+    python scripts/timelapse.py finalize --out "D:/交付/镜头01" --decision later
+    python scripts/timelapse.py finalize --out "D:/交付/镜头01" --decision final --yes
+
+第一条只预览。finalize 只有同时指定 --decision final 和 --yes 才执行回收。单独 --yes 会报错。最后一条确认定稿，回收本次自建且通过核对的显影缓存。对比片默认保留，单独明确删除时另加 --remove-compare。新入口依赖 v8 的母版发布记录。旧版缓存仍按 clean 流程处理。普通编码异常退出时仅清理本次暂存媒体，复测失败的 unchecked 文件保留供排查。强制终止进程或断电可能留下暂存文件。

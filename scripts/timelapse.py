@@ -1,6 +1,8 @@
 """延时素材增稳 + 山体锁定 + 交付编码（H.264 High 10 / MP4 / SDR Rec.709）。
 
 子命令：
+  finalize 确认定稿、继续调整或稍后处理
+  clean    预览已完成 RAW 输出中的可回收缓存，显式确认后回收
   develop  只显影 RAW，生成可复用的线性 RGB 缓存
   run      完整流程：配准 -> 对齐 -> 山体锁帧 -> 4K 母版 + 1080p 对比片
   inspect  抽样识别运动并给出建议
@@ -28,17 +30,18 @@ import cv2
 import numpy as np
 
 if __package__:
-    from . import tl_media, scene_grade
-    from .recognition import inspect_motion, check_comparison
+    from . import tl_media, scene_grade, runlog, delivery
+    from .recognition import inspect_motion, check_comparison, _pair, _gray
 else:
-    import tl_media, scene_grade
-    from recognition import inspect_motion, check_comparison
+    import tl_media, scene_grade, runlog, delivery
+    from recognition import inspect_motion, check_comparison, _pair, _gray
 
 try:
     import imageio_ffmpeg
 except ImportError:  # 允许直接指定系统 ffmpeg
     imageio_ffmpeg = None
 
+VERSION = "review-v11-revised"
 PROXY_W = 1920          # 配准用的代理宽度
 MARGIN = 24             # 四边安全边距（原始像素）
 SAMPLE_EVERY = 12       # 中值采样间隔（帧）
@@ -54,7 +57,7 @@ def natural_key(p: Path):
 
 
 def imread_any(path: Path):
-    if isinstance(path, tl_media.Frame):
+    if hasattr(path, "proxy"):
         return path.proxy()
     with open(path, "rb") as f:
         buf = np.frombuffer(f.read(), dtype=np.uint8)
@@ -78,6 +81,7 @@ def bandpass(g, sigma=5.0):
     return np.uint8(np.clip(128.0 + 60.0 * z, 0, 255))
 
 
+@runlog.traced("input")
 def open_sequence(a):
     return tl_media.open_sequence(a, JPEG_EXT, natural_key)
 
@@ -118,6 +122,8 @@ def measure(files, roi, collect_samples=True, rows=None, monitor=None):
             mask[y0:y1, x0:x1] = 255
             pts = cv2.goodFeaturesToTrack(ref, 1400, 0.008, 10, mask=mask, blockSize=7)
             if pts is None or len(pts) < 12:
+                if isinstance(p,scene_grade.GroundFrame):
+                    raise ValueError(scene_grade.GROUND_ERROR)
                 raise SystemExit("ROI 内特征点不足，换个 --roi")
             shifts.append((0.0, 0.0, 0.0, 1.0, len(pts), 1.0))
             if rows is not None:
@@ -308,6 +314,7 @@ def _fill_nan(x):
     return x
 
 
+@runlog.traced("lk")
 def measure_chain(files, roi, redetect=30, gate_deg=2.0, gate_scale=0.03, gate_px=40.0, monitor=None):
     """帧间链式配准，累积出「首帧坐标 -> 第 k 帧坐标」的相似变换参数。
 
@@ -450,6 +457,7 @@ def measure_chain(files, roi, redetect=30, gate_deg=2.0, gate_scale=0.03, gate_p
     return np.array(out), orig_w, orig_h
 
 
+@runlog.traced("ecc")
 def measure_ecc(files, roi, motion="euclidean", min_cc=0.55, redetect=30, verbose=True, monitor=None):
     """用「逐对 ECC 全画幅配准」累积轨迹，替代链式 LK 配准。
 
@@ -532,6 +540,8 @@ def measure_ecc(files, roi, motion="euclidean", min_cc=0.55, redetect=30, verbos
         if verbose and ((i + 1) % 50 == 0 or i + 1 == n):
             print(f"  ECC 配准 {i+1}/{n}（相关系数不足 {bad}，锚定缺失 {anchor_miss}）", flush=True)
 
+    if n>1 and bad > .5*(n-1):
+        raise ValueError("ECC 多数帧对不收敛，建议换 --reg 或检查地景")
     sp = np.full((n, 4), np.nan)
     for i, s in enumerate(steps):
         if s is not None:
@@ -585,32 +595,233 @@ def _proxy_gray(path, W=PROXY_W):
     return g.astype(np.float32) / 255.0, w / W
 
 
-def inspect_track(files):
-    """为显式链式配准及 ECC 提供首末帧参考，单独用于漂移提示。"""
-    g0, k = _proxy_gray(files[0])
-    g1, _ = _proxy_gray(files[-1])
-    crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-7)
-    out = {"scale": 1.0, "cc": 0.0, "dx": 0.0, "dy": 0.0, "w": g0.shape[1]}
-    try:
-        cc, W = cv2.findTransformECC(g0, g1, np.eye(2, 3, dtype=np.float32),
-                                     cv2.MOTION_AFFINE, crit, None, 5)
-        out.update(scale=float(np.hypot(W[0, 0], W[1, 0])), cc=float(cc),
-                   dx=float(W[0, 2] * k), dy=float(W[1, 2] * k))
-    except cv2.error:
-        pass
-    return out
+def _roi_match(source,target,roi):
+    """Independent long-baseline check with mutual SIFT matches on the chosen layer."""
+    h,w = source.shape
+    x,y,u,v = np.rint(np.asarray(roi)*[w,h,w,h]).astype(int)
+    mask = np.zeros_like(source)
+    mask[y:v,x:u] = 255
+    sift = cv2.SIFT_create(nfeatures=6000)
+    # Only constrain the source. A landmark may travel outside its initial ROI.
+    enhance = cv2.createCLAHE(clipLimit=2.0,tileGridSize=(12,8))
+    ka,da = sift.detectAndCompute(enhance.apply(source),mask)
+    kb,db = sift.detectAndCompute(enhance.apply(target),None)
+    if da is None or db is None or min(len(da),len(db))<20:
+        return None
+    matcher = cv2.BFMatcher()
+    def matches(a,b):
+        return {m.queryIdx:m.trainIdx for m,n in matcher.knnMatch(a,b,k=2)
+                if m.distance<.75*n.distance}
+    reverse = matches(db,da)
+    pairs = [(ka[i].pt,kb[j].pt) for i,j in matches(da,db).items() if reverse.get(j)==i]
+    if len(pairs)<20:
+        return None
+    p,q = np.float32(pairs).transpose(1,0,2).copy()
+    M,ok = cv2.estimateAffinePartial2D(p,q,method=cv2.RANSAC,ransacReprojThreshold=3.,
+                                       maxIters=3000,confidence=.999)
+    if M is None or ok is None or not np.isfinite(M).all():
+        return None
+    keep = ok.ravel().astype(bool)
+    if keep.sum()<16 or keep.mean()<.32 or np.ptp(p[keep,0])<.22*(u-x):
+        return None
+    if not .35 < np.linalg.det(M[:,:2]) < 3:
+        return None
+    return np.vstack([M,[0.,0.,1.]]),int(keep.sum())
+
+
+def _follow_region(roi,T,shape):
+    h,w = shape
+    x,y,u,v = roi
+    corners = np.array([[x,y],[x,v],[u,y],[u,v]])*[w,h]
+    warped = (corners@T[:2,:2].T+T[:2,2])/[w,h]
+    lo,hi = np.clip([warped.min(0),warped.max(0)],0,1)
+    if np.min(hi-lo)<.08:
+        return None
+    return [*lo,*hi]
+
+
+def _chain_check(frames,indices,roi,trace):
+    trace["status"] = "failed"
+    # Independent of the selected registration and its measured endpoint.
+    T = np.eye(3)
+    support = []
+    for left,right in zip(indices,indices[1:]):
+        a,b = frames[left],frames[right]
+        region = _follow_region(roi,T,a.shape)
+        trace.update(pair=[int(left),int(right)])
+        if region is None:
+            trace["reason"] = "roi_outside"
+            return None
+        pair = _pair(a,b,region)
+        if pair is None:
+            trace["reason"] = "insufficient_landmarks"
+            return None
+        det = float(np.linalg.det(pair[0][:2,:2]))
+        if pair[1]<.08 or pair[2]>2.5 or not .75<det<1.33:
+            trace.update(reason="pair_quality",ratio=float(pair[1]),error=float(pair[2]),det=det)
+            return None
+        T = pair[0]@T
+        support.append(pair[1])
+    trace.pop("pair",None)
+    trace["support"] = float(np.median(support))
+    if trace["support"]<.25:
+        trace["reason"] = "low_support"
+        return None
+    trace["status"] = "ok"
+    return T,trace["support"]
+
+
+def _bridge(gray,n,roi,w,h,steps,trace):
+    """Compose shorter mutual feature matches independently of the tracked shifts."""
+    ids = np.rint(np.linspace(0,n-1,steps+1)).astype(int).tolist()
+    transform = np.eye(3)
+    first = gray(0)
+    counts = []
+    for left,right in zip(ids,ids[1:]):
+        region = _follow_region(roi,transform,first.shape)
+        last = gray(right)
+        match = _roi_match(first,last,region) if region is not None else None
+        if match is None or match[1]<24:
+            trace.update(status="failed",pair=[left,right],reason="insufficient_landmarks")
+            return None
+        transform = match[0]@transform
+        counts.append(match[1])
+        first = last
+    params = _params_from_T(transform,w/PROXY_W,w,h)
+    trace.update(status="ok",inliers=counts,endpoint=list(params))
+    return np.array(params)
+
+
+def _bridge_consensus(anchors,paths,w):
+    # Both feature chains must agree tightly and have independent optical-flow support.
+    if len(anchors)!=2:
+        return None
+    a,b = anchors
+    scale = max(1.,min(np.linalg.norm(a[:2]),np.linalg.norm(b[:2])))
+    if (np.linalg.norm(a[:2]-b[:2])>max(2*w/960,.10*scale)
+            or abs(a[2]-b[2])>1 or abs(a[3]-b[3])>.02):
+        return None
+    center = (a+b)/2
+    offsets = np.abs(paths-center)
+    support = ((np.linalg.norm(offsets[:,:2],axis=1)<=max(2.5*w/960,.18*scale))
+               &(offsets[:,2]<=2)&(offsets[:,3]<=.04))
+    if support.sum()<max(1,len(paths)//2+1):
+        return None
+    return center.tolist(),int(support.sum())
+
+
+@runlog.traced("verify")
+def inspect_track(files,roi,w,h):
+    """Use different time spacings and direct landmarks, never the submitted shifts."""
+    def gray(i):
+        return np.rint(_proxy_gray(files[i])[0]*255).astype("uint8")
+    direct = _roi_match(gray(0),gray(-1),roi)
+    result = dict(trusted=False,method="unavailable",cc=None)
+    estimates = []
+    if direct:
+        estimates.append(("roi_sift",_params_from_T(direct[0],w/PROXY_W,w,h)))
+        result["inliers"] = direct[1]
+    count = min(33,len(files))
+    ids = np.rint(np.linspace(0,len(files)-1,count)).astype(int)
+    if len(files)>2*count:
+        ids[1:-1:3] += 1
+    # Cache only shared samples, independently of the registration being checked.
+    # Longer gaps are less reliable during turns. Sample between the old keyframes
+    # instead of discarding every other frame, without voting twice for one path.
+    from functools import lru_cache
+    @lru_cache(maxsize=48)
+    def frame(i):
+        return _gray(files[i])
+    paths = [ids]
+    if count>=5:
+        paths += [np.r_[0,ids[2:-1:2],len(files)-1],np.r_[0,ids[1:-1:2],len(files)-1]]
+    if len(files)>count:
+        for steps,offset in ((40,.44),(56,-.38)):
+            steps = min(steps,len(files)-1)
+            middle = np.rint((np.arange(1,steps)+offset)*(len(files)-1)/steps).astype(int)
+            paths.append(np.unique(np.r_[0,middle,len(files)-1]))
+    ratios = []
+    seen = set()
+    result["checks"] = [dict(method="roi_sift",status="ok") if direct else
+                        dict(method="roi_sift",status="failed",reason="no_match")]
+    for schedule in paths:
+        key = tuple(map(int,schedule))
+        if key in seen or len(key)<3:
+            continue
+        seen.add(key)
+        trace = dict(method="sampled_roi",samples=len(key),status="not_run")
+        result["checks"].append(trace)
+        check = _chain_check({i:frame(i) for i in key},key,roi,trace)
+        if check:
+            params = _params_from_T(check[0],w/960,w,h)
+            trace.update(status="ok",endpoint=list(params))
+            estimates.append(("sampled_roi",params))
+            ratios.append(check[1])
+    frame.cache_clear()
+    result.update(support=ratios,estimates=len(estimates))
+    if not estimates:
+        result["reason"] = "insufficient_landmarks"
+        return result
+    values = np.asarray([p for _,p in estimates])
+    # Require pairwise agreement, not just proximity to an average of outliers.
+    from itertools import combinations
+    delta = np.abs(values[:,None,:]-values[None,:,:])
+    length = np.linalg.norm(values[:,:2],axis=1)
+    tolerance = np.maximum(2.5*w/960,.18*np.minimum.outer(length,length))
+    agree = ((np.linalg.norm(delta[:,:,:2],axis=2)<=tolerance)&
+             (delta[:,:,2]<=2)&(delta[:,:,3]<=.04))
+    keep = np.zeros(len(values),bool)
+    for size in range(len(values),0,-1):
+        groups = [g for g in combinations(range(len(values)),size) if agree[np.ix_(g,g)].all()]
+        if groups:
+            if len(groups)==1:
+                keep[list(groups[0])] = True
+            else:
+                result["ambiguous"] = True
+            break
+    result["range_px"] = [values[:,:2].min(0).tolist(),values[:,:2].max(0).tolist()]
+    result["agreeing"] = int(keep.sum())
+    if keep.sum()<2 or keep.sum()<=len(values)/2:
+        # A well-constrained direct match is sufficient for a short clip only.
+        if not (len(values)==1 and direct and direct[1]>=32 and count<5):
+            result["reason"] = "insufficient_consensus"
+            if (not direct and len(files)>=17 and len(values)>=2 and
+                    (np.max(np.abs(values[:,2]))>=15 or np.max(length)>=.07*w)):
+                anchors = []
+                for steps in (4,7):
+                    trace = dict(method="segmented_sift",samples=steps+1)
+                    result["checks"].append(trace)
+                    anchor = _bridge(gray,len(files),roi,w,h,steps,trace)
+                    if anchor is not None:
+                        anchors.append(anchor)
+                result["bridge_estimates"] = len(anchors)
+                resolved = _bridge_consensus(anchors,values,w)
+                if resolved:
+                    result["sampled_ambiguous"] = result.pop("ambiguous",False)
+                    (dx,dy,angle,scale),votes = resolved
+                    result.pop("reason")
+                    result.update(trusted=True,method="segmented_sift+samples",dx=dx,dy=dy,
+                                  angle=angle,scale=scale,bridge_support=votes)
+                else:
+                    result["guidance"] = "转向或位移较大，请选取持续可见的地景，或拆成重叠较多的短段复核。"
+            return result
+    dx,dy,angle,scale = np.median(values[keep],axis=0).tolist()
+    result.update(method="roi_sift+samples" if direct and keep[0] and len(values)>1
+                  else "roi_sift" if len(values)==1 else "sampled_roi",
+                  dx=dx,dy=dy,angle=angle,scale=scale,trusted=True)
+    return result
 
 
 def check_track_against_truth(shifts, info, warn=0.25):
-    """把累积轨迹的末帧位移和自检的真值对一下，差太多就提示配准可能挑错层。"""
-    if info.get("cc", 0.0) < 0.35:
-        print("  配准自检：首末帧互配不收敛，跳过对表（大转向/推近的素材属正常）", flush=True)
+    if not info.get("trusted"):
+        print(f"  配准自检：轨迹末帧 ({shifts[-1,0]:+.1f},{shifts[-1,1]:+.1f}) vs 首末帧互配 "
+              "(地景互配依据不足或冲突，跳过对表)",flush=True)
         return None
     dx, dy = float(shifts[-1, 0]), float(shifts[-1, 1])
     tdx, tdy = info["dx"], info["dy"]
     norm = max(1.0, math.hypot(tdx, tdy))
     err = math.hypot(dx - tdx, dy - tdy) / norm
-    flag = "" if err <= warn else f"  ← 偏差 {err*100:.0f}%，建议换 --reg"
+    flag = f"  偏差 {err:.1%}" + ("，建议换 --reg" if err > warn else "")
     print(f"  配准自检：轨迹末帧 ({dx:+.0f},{dy:+.0f}) vs 首末帧互配 ({tdx:+.0f},{tdy:+.0f})"
           f"{flag}", flush=True)
     return err
@@ -935,6 +1146,7 @@ class GridTrackingError(SystemExit):
     """区域光流丢失，可用其他配准器重试。"""
 
 
+@runlog.traced("grid")
 def measure_grid(files, roi, monitor=None):
     """每帧重新均匀取点，避免长链集中在少数楼顶。每帧只用一张全局变换。"""
     prev = None
@@ -957,6 +1169,9 @@ def measure_grid(files, roi, monitor=None):
             quality.append((len(pts), 1.0))
         else:
             p, q = _matches(prev, g, pts, 33)
+            if isinstance(path, scene_grade.GroundFrame):
+                if len(p) < 24 or np.ptp(p[:,0]) < .15*PROXY_W:
+                    raise GridTrackingError(scene_grade.GROUND_ERROR)
             step = _similarity_step(p, q, PROXY_W, ph)
             if step is None:
                 raise GridTrackingError(f"第 {i+1} 帧有效跟踪点不足，请调整 --roi 或改用 --reg lk")
@@ -980,30 +1195,74 @@ def _integrate(steps, k, w, h):
     return out
 
 
+@runlog.traced("choose")
+def choose_registration(files, roi, a):
+    """Cross-check sampled steps against independent ROI corner RANSAC."""
+    scores = {"grid": [], "ecc": []}
+    indices = np.unique(np.rint(np.linspace(0,len(files)-2,min(7,len(files)-1))).astype(int))
+    mode = (cv2.MOTION_EUCLIDEAN if getattr(a,"ecc_motion","euclidean")=="euclidean"
+            else cv2.MOTION_AFFINE)
+    crit = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS,60,1e-6)
+    valid = 0
+    for i in indices:
+        u,v = _gray(files[i]),_gray(files[i+1])
+        check = _pair(u,v,roi)
+        if check is None or check[1]<.12 or check[2]>1.5:
+            continue
+        valid += 1
+        h,w = u.shape
+        points = np.array([[.5,.5],[.25,.25],[.25,.75],[.75,.25],[.75,.75]])*[w-1,h-1]
+        def flow(T):
+            return points@T[:2,:2].T+T[:2,2]-points
+        truth = flow(check[0])
+        norm = max(1.,float(np.sqrt(np.mean(np.sum(truth**2,axis=1)))))
+        def score(name,T):
+            diff = flow(T)-truth
+            err = float(np.sqrt(np.mean(np.sum(diff**2,axis=1))))/norm
+            if np.isfinite(err):
+                scores[name].append(err)
+        p,q = _matches(u,v,_grid(roi,w,h,52,26),17)
+        step = _similarity_step(p,q,w,h)
+        if step is not None:
+            score("grid",_A_of(step,w,h))
+        try:
+            cc,M = cv2.findTransformECC(u,v,np.eye(2,3,dtype="f"),mode,crit,None,3)
+        except cv2.error:
+            continue
+        if cc>=.55 and np.isfinite(M).all() and np.linalg.det(M[:,:2])>0:
+            score("ecc",_A_of(_params_from_T(np.vstack([M,[0,0,1]]),1,w,h),w,h))
+    needed = max(math.ceil(.5*len(indices)),math.ceil(.7*valid))
+    report = dict(sample_pairs=len(indices), references=valid, required=needed)
+    eligible = {}
+    for name,values in scores.items():
+        err = float(np.median(values)) if values else None
+        report[name] = dict(relative_error=err, pairs=len(values))
+        if len(values)>=needed and err<=.25:
+            eligible[name] = err
+    selected = min(eligible,key=eligible.get) if eligible else None
+    report["reason"] = "有效帧对充足且抽样相对偏差最小" if selected else "两路均缺少可靠依据"
+    return selected,report
+
+
+@runlog.traced("motion")
 def inspect_plan(files, a):
     """仅抽样，不渲染。显式模式始终优先于识别结果。"""
     try:
         info = inspect_motion(files, a.roi)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    if isinstance(files[0], scene_grade.GroundFrame) and info.get("kind") == "跟踪依据不足":
+        raise ValueError(scene_grade.GROUND_ERROR)
     mode = info["mode"] if a.mode == "auto" else a.mode
     if a.mode == "static" or (a.mode == "moving" and a.reg != "auto"):
         info["roi"] = a.roi or [0.05, 0.40, 0.95, 0.78]
     info["selected_mode"] = mode
     if mode == "moving":
-        # 稳定地物足够时优先区域光流。全画面近似刚性且没有指定区域时可选 ECC。
-        reg = a.reg
-        if reg == "auto":
-            if info.get("inlier_ratio", 0) < 0.08:
-                reg = "lk"
-            elif (a.roi is None and info.get("scale_ratio", 2) < 1.008
-                  and info.get("rotation_span_deg", 90) < 2
-                  and info.get("residual_px", 10) < 0.35 and info["roi"][1] <= 0.2
-                  and info.get("span_px", 999) < 120):
-                reg = "ecc"
-            else:
-                reg = "grid"
-        info["reg"] = reg
+        info["reg"] = a.reg
+        if a.reg == "auto":
+            info["reg"], info["registration_scores"] = choose_registration(files,info["roi"],a)
+            if not info["reg"]:
+                info["reason"] = "没有足够一致的配准结果，请检查 --roi 或显式指定 --reg"
         turn = info.get("rotation_span_deg", 0) > 6
         zoom = info.get("scale_ratio", 1) > 1.045
         target = 22 if turn else 24 if zoom else 26
@@ -1012,31 +1271,62 @@ def inspect_plan(files, a):
     return info
 
 
+@runlog.traced("scene")
+def tracking_inputs(files, a):
+    scene = scene_grade.analyze(files, a)
+    a.tracking_files = files
+    if scene["selected"] == "stars":
+        a.tracking_files = [scene_grade.GroundFrame(f, imread_any) for f in files]
+        a.no_lock, a.row_stabilize = True, False
+        scene["tracking"] = "ground_contours"
+    return scene
+
+
 def cmd_inspect(a):
     files = open_sequence(a)
-    info = inspect_plan(files, a)
+    scene = tracking_inputs(files, a)
+    info = inspect_plan(a.tracking_files, a)
+    info["version"] = VERSION
+    if hasattr(a,"reference_info"):
+        info["reference"] = a.reference_info
     info["input"] = a.input_info
-    info["scene"] = scene_grade.analyze(files, a)
+    info["scene"] = scene
+    runlog.decision(info,scene)
+    runlog.event("result",frames=len(files),mode=info["selected_mode"],scene=scene["selected"])
     print(json.dumps(info, ensure_ascii=False, indent=2))
 
 
 def prepare(files, a):
+    scene = tracking_inputs(files, a)
     a.automatic = a.mode == "auto"
     a.auto_smooth = a.smooth is None
     a.auto_reg = a.reg == "auto"
     if a.automatic or (a.mode == "moving" and a.auto_reg):
-        info = inspect_plan(files, a)
+        info = inspect_plan(a.tracking_files, a)
     else:
         info = dict(selected_mode=a.mode, kind="手动指定", frames=len(files),
                     roi=a.roi or [0.05, 0.40, 0.95, 0.78])
+        if a.mode=="moving":
+            info["reg"] = a.reg
+    info["version"] = VERSION
+    runlog.decision(info,scene)
     print("模式选择", json.dumps(info, ensure_ascii=False), flush=True)
+    a.plan = info
+    if hasattr(a,"reference_info"):
+        info["reference"] = a.reference_info
+    info["input"] = a.input_info
+    info["scene"] = scene
+    if info["selected_mode"]=="uncertain" or (info["selected_mode"]=="moving" and not info.get("reg")):
+        runlog.event("blocked",reason="insufficient_support")
+    if info["selected_mode"]=="moving" and not info.get("reg"):
+        if a.cmd=="run" and not getattr(a,"failure_dir",None):
+            a.out.mkdir(parents=True,exist_ok=True)
+            (a.out/"analysis.json").write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding="utf-8")
+        raise ValueError(info["reason"])
     if info["selected_mode"] == "uncertain":
         raise SystemExit(f"需要确认拍摄类型（{info['kind']}）。相机是否有意移动？"
                          "固定机位用 --mode static，移动运镜用 --mode moving。")
-    info["input"] = a.input_info
-    info["scene"] = scene_grade.analyze(files, a)
     print("调色场景", json.dumps(info["scene"], ensure_ascii=False), flush=True)
-    a.plan = info
     a.mode = info["selected_mode"]
     a.roi = info["roi"]
     a.reg = info.get("reg", a.reg)
@@ -1048,13 +1338,17 @@ def prepare(files, a):
         a.no_lock = True
 
 
+@runlog.traced("exposure")
 def exposure_plan(files, shifts, a):
     if getattr(a,"city_monitor",None) is not None:
         a.city_monitor.finish(a)
+        runlog.event("city",events=len(a.plan["scene"]["city"]["events"]))
     if getattr(a, "grade", None) and a.grade.use_regions:
+        runlog.event("deflicker",enabled=True,regions=True,strength=a.grade.strength)
         print("run 时按 look.static 在增稳后的画幅测量，跳过自动去闪。")
         return None
     if a.deflicker is False:
+        runlog.event("deflicker",strength=0.,enabled=False)
         a.plan.update(deflicker="手动关闭", strength=0.0)
         return None
     auto = a.deflicker is None and a.defl_strength is None
@@ -1077,6 +1371,7 @@ def exposure_plan(files, shifts, a):
     print(f"去闪 {a.plan['deflicker']}，强度 {strength:.2f}，相对曝光逐帧变化 σ "
           f"{np.diff(ys).std():.4f} → {np.diff(ys+ev).std():.4f} EV，"
           f"最大校正 {np.abs(ev).max():.3f} EV", flush=True)
+    runlog.event("deflicker",strength=strength)
     return (corr, ys, ev) if strength > 0 else None
 
 
@@ -1107,7 +1402,7 @@ def trajectory(shifts, w, h, a, out_w, out_h):
         target = np.array([_A_of(row, w, h) for row in sm])
         correction = measured @ np.linalg.inv(target)
         try:
-            crop = fit_crop(w, h, correction, out_w, out_h)
+            crop = fit_crop(w, h, correction, out_w, out_h, margin=32)
         except SystemExit:
             if not a.auto_smooth or a.smooth <= 3 or w <= out_w or h <= out_h:
                 raise
@@ -1118,16 +1413,41 @@ def trajectory(shifts, w, h, a, out_w, out_h):
         print(f"缩短自动平滑窗口至 {a.smooth} 帧，重新计算安全画幅", flush=True)
 
 
+@runlog.traced("registration")
 def moving_track(files, a):
+    reg, shifts, w, h = _register(files, a)
+    info = inspect_track(files,a.roi,w,h)
+    a.plan["reg"] = reg
+    a.plan["endpoint"] = dict(**info, relative_error=check_track_against_truth(shifts, info))
+    a.plan["endpoint"]["track_xy"] = shifts[-1,:2].tolist()
+    err = a.plan["endpoint"]["relative_error"]
+    runlog.event("trajectory",reg=reg,width=w,height=h,dx=shifts[-1,0],dy=shifts[-1,1],
+                 relative_error=err,cc=info["cc"])
+    if err is None or err>.25:
+        runlog.event("warning",reason="no_convergence" if err is None else "drift")
+    if err is not None and err>.25 and a.cmd=="run":
+        folder = a.out.resolve()
+        a.plan["delivery"] = "配准偏差超限"
+        save_shifts(folder,shifts)
+        if not getattr(a,"failure_dir",None):
+            (folder/"analysis.json").write_text(json.dumps(a.plan,ensure_ascii=False,indent=2),encoding="utf8")
+        runlog.event("blocked",reason="drift")
+        raise ValueError("可信地景对表偏差超过 25%，已停止编码，请核对 ROI 与配准方式")
+    return reg, shifts, w, h
+
+
+def _register(files, a):
     if a.reg == "grid":
         try:
             return "grid", *measure_grid(files, a.roi, monitor=a.city_monitor)
         except GridTrackingError as exc:
             if not a.auto_reg:
                 raise
+            if a.plan["scene"]["selected"]=="stars":
+                raise ValueError(scene_grade.GROUND_ERROR) from exc
+            runlog.event("warning",reason="grid_fallback",reg="lk")
             print(f"{exc}，自动回退到链式配准", flush=True)
             return "lk", *measure_chain(files, a.roi, a.redetect, monitor=a.city_monitor)
-    info = inspect_track(files)
     reg = a.reg
     if reg == "ecc":
         print("  配准方式：逐对 ECC 全画幅（吃重复纹理/流云更稳）+ 长基线锚定", flush=True)
@@ -1136,10 +1456,46 @@ def moving_track(files, a):
                                              redetect=a.redetect, monitor=a.city_monitor)
     else:
         shifts, orig_w, orig_h = measure_chain(files, a.roi, a.redetect, monitor=a.city_monitor)
-    check_track_against_truth(shifts, info)
     return reg, shifts, orig_w, orig_h
 
 
+def guard_static(shifts, width, height, plan):
+    """Reject isolated bad first-frame matches before crop/row compensation."""
+    # All four components in equivalent source pixels, including corner motion.
+    radius = .5 * math.hypot(width, height)
+    scale = np.array([1., 1., radius*math.pi/180, radius])
+    values = (shifts[:, :4] - [0, 0, 0, 1]) * scale
+    if not np.isfinite(values).all():
+        raise ValueError("固定配准出现无效值，检查地景跟踪区")
+    peak = float(np.linalg.norm(values,axis=1).max())
+    span = plan.get("span_px")
+    # span is in 1920-wide proxy units, never an endpoint translation.
+    locked = (span is not None and span < 1 and peak > 5
+              and plan.get("jitter_px",0) < .5 and plan.get("inlier_ratio",1) >= .7)
+    bad = np.zeros(len(values), bool)
+    if locked:
+        shifts[:, :4] = [0,0,0,1]
+        print("抽样确认机位近乎静止，全程跟踪与其矛盾，停用几何补偿", flush=True)
+    else:
+        # Preserve real isolated shake when supported by strong correspondences.
+        for j in range(4):
+            filtered = _hampel(values[:,j],win=11,k=5.,floor=3.)
+            suspect = np.abs(values[:,j]-filtered) > 3.
+            bad |= suspect & ((shifts[:,5] < .65) | (shifts[:,4] < 32)
+                              | (np.abs(values[:,j]-filtered) > max(8.,width*.002)))
+        bad[0] = False
+        if bad.any():
+            if bad.mean() > .25:
+                raise ValueError("固定机位跟踪不可靠，检查 --roi 后重新配准")
+            for j in range(4):
+                shifts[:,j] = _fill_nan(np.where(bad,np.nan,shifts[:,j]))
+            print(f"已插值修复 {int(bad.sum())} 帧异常配准",flush=True)
+    plan["static_guard"] = dict(locked=bool(locked), raw_peak_px=round(peak,3),
+                                rejected=np.flatnonzero(bad).tolist())
+    return locked or bool(bad.any())
+
+
+@runlog.traced("registration")
 def static_track(files, a, collect_samples):
     rows = None
     if a.row_stabilize:
@@ -1148,7 +1504,12 @@ def static_track(files, a, collect_samples):
         else:
             from static_rows import RowStabilizer
         rows = RowStabilizer(len(files))
-    shifts, w, h, samples = measure(files, a.roi, collect_samples, rows, monitor=a.city_monitor)
+    shifts, w, h, samples = measure(a.tracking_files, a.roi, collect_samples, rows, monitor=a.city_monitor)
+    if guard_static(shifts, w, h, a.plan):
+        # Row fields and lock masks have already seen the rejected coordinates.
+        rows = None
+        a.no_lock = True
+        samples = []
     if rows is not None:
         accepted = sum(check["accepted"] for check in rows.checks)
         print(f"固定镜头分行补偿：{accepted}/{len(rows.checks)} 个窗口通过验证", flush=True)
@@ -1157,18 +1518,130 @@ def static_track(files, a, collect_samples):
             rows = None
     else:
         a.plan["row_stabilization"] = dict(active=False, disabled=True)
+    guard = a.plan["static_guard"]
+    runlog.event("trajectory",width=w,height=h,locked=guard["locked"],peak=guard["raw_peak_px"],
+                 rejected=len(guard["rejected"]),rows=rows is not None)
     return shifts, w, h, samples, rows
 
 
+def save_shifts(outdir,shifts):
+    np.savetxt(outdir / "shifts.csv",
+               np.c_[np.arange(len(shifts)), shifts[:, 0], shifts[:, 1], shifts[:, 2], shifts[:, 3]],
+               delimiter=",", header="frame,dx,dy,theta_deg,scale", comments="",
+               fmt=["%d", "%.4f", "%.4f", "%.5f", "%.7f"])
+
+
 def cmd_run(a):
+    if not getattr(a,"deblow",False) and getattr(a,"deblow_region",None) is None:
+        a.run_stage = "输入检查"
+        a.failure_dir = None
+        try:
+            dest = a.out.resolve()
+            protected = [a.source.resolve()]
+            if getattr(a,"references",None):
+                protected.append(a.references.resolve())
+            if any(p==dest or p in dest.parents for p in protected):
+                raise ValueError("输出目录不能放在源素材或参考图目录里，请指定独立的 --out")
+            if any(dest in p.parents for p in protected):
+                raise ValueError("输出目录不能包含源素材或参考图，请指定独立的 --out")
+            a.failure_dir = dest
+            if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
+                raise ValueError("输出目录已有文件或配置，请使用新的 --out 目录")
+            return _run(a)
+        except (Exception,SystemExit,KeyboardInterrupt) as error:
+            try:
+                delivery.failure(a,error,VERSION)
+            except Exception:
+                print("故障记录无法写入，请保留控制台提示，原有文件不覆盖。",file=sys.stderr)
+            raise
+    with _highlight_module().Session(a,ffmpeg_exe(a.ffmpeg)) as job:
+        return _run(a,job)
+
+
+class _EncodingFiles:
+    """Own only this invocation's pending media. Leave completed QC evidence alone."""
+    def __init__(self):
+        self.files = {}
+        self.active = []
+
+    def stage(self,target):
+        import uuid
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"输出已存在，请使用新目录 {target.name}")
+        path = target.with_name(".encoding-"+uuid.uuid4().hex+".mp4")
+        self.files[target] = path
+        return path
+
+    def publish(self,target):
+        import os
+        temp = self.files[target]
+        if not temp.exists():
+            return  # In-memory encoder sinks have no output file.
+        if os.name=="nt":
+            temp.rename(target)
+        else:
+            os.link(temp,target)
+            temp.unlink()
+        del self.files[target]
+
+    def cleanup(self):
+        for proc in self.active:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            except OSError:
+                runlog.event("warning",stage="encoding",reason="io_error")
+        for path in self.files.values():
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                runlog.event("warning",stage="encoding",reason="io_error")
+
+
+def _run(a,repair=None):
+    if repair is not None:
+        return _render_run(a,repair,None)
+    staging = _EncodingFiles()
+    try:
+        return _render_run(a,None,staging)
+    finally:
+        staging.cleanup()
+
+
+def _ground_span(measured,expected):
+    if not np.isfinite([measured,expected]).all():
+        raise ValueError(scene_grade.GROUND_ERROR)
+    result = dict(method="ground_span",span_px=float(measured),expected_px=float(expected),
+                  proxy_width=1920,relative_error=None)
+    if max(measured,expected)<5:
+        result.update(status="not_required",reason="displacement_below_threshold")
+    else:
+        error = abs(measured-expected)/max(expected,1.)
+        result.update(status="failed" if error>=.25 else "ok",relative_error=float(error))
+    return result
+
+
+def _ground_message(result):
+    detail = f"地景跨度（1920 像素宽）轨迹 {result['span_px']:.2f} / 抽样 {result['expected_px']:.2f} 像素"
+    if result["status"]=="not_required":
+        return detail+"，均小于 5 像素，无需计算相对偏差。"
+    return detail+f"，偏差 {result['relative_error']:.1%}"
+
+
+def _render_run(a,repair,staging):
     src = a.source.resolve()
     outdir = a.out.resolve()
     if src == outdir or src in outdir.parents:
         raise SystemExit("输出目录不能放在源素材里，原始素材必须保持原样")
 
+    if staging and any((outdir/name).exists() for name in ("analysis.json","finalization.json")):
+        raise ValueError("该输出目录已有处理记录，请使用新目录")
+    a.run_stage = "输入、显影与参考图预检"
     files = open_sequence(a)
     grade = a.grade
 
+    a.run_stage = "机位和场景识别"
     prepare(files, a)
     outdir.mkdir(parents=True, exist_ok=True)
     out_w = a.width
@@ -1180,17 +1653,35 @@ def cmd_run(a):
 
     print(f"源目录 {src}\n帧数 {len(files)}  目标 {out_w}x{out_h} @ {a.fps}fps")
 
+    a.run_stage = "配准"
     print("阶段1/4 配准 ...", flush=True)
     moving = a.mode == "moving"
     rows = None
     if moving:
-        reg, shifts, orig_w, orig_h = moving_track(files, a)
+        reg, shifts, orig_w, orig_h = moving_track(a.tracking_files, a)
         samples = []
         if not a.no_lock:
             print("  移动延时不做山体锁帧（构图在变，静态天际线掩膜无意义），已自动关闭")
         a.no_lock = True
     else:
         shifts, orig_w, orig_h, samples, rows = static_track(files, a, not a.no_lock)
+    if a.plan["scene"]["selected"] == "stars" and "span_px" in a.plan:
+        from scipy.ndimage import median_filter
+        sample = shifts[a.plan["sample_indices"],:4]
+        curve = np.column_stack((sample[:,:2]*(1920/orig_w),
+                                 960*np.deg2rad(sample[:,2]),960*np.log(sample[:,3])))
+        measured = float(np.linalg.norm(np.ptp(median_filter(curve,(3,1),mode="nearest"),axis=0)))
+        expected = a.plan["span_px"]
+        check = _ground_span(measured,expected)
+        a.plan["ground_check"] = check
+        if not moving:
+            a.plan["endpoint"] = dict(check)
+        runlog.event("ground_check",**check)
+        if check["status"]=="failed":
+            print(_ground_message(check))
+            if not getattr(a,"failure_dir",None):
+                (outdir/"analysis.json").write_text(json.dumps(a.plan,ensure_ascii=False,indent=2),encoding="utf-8")
+            raise ValueError(scene_grade.GROUND_ERROR)
     dxs, dys = shifts[:, 0], shifts[:, 1]
     print(f"  位移 dx [{dxs.min():+.2f},{dxs.max():+.2f}]  dy [{dys.min():+.2f},{dys.max():+.2f}] (原始像素)")
 
@@ -1242,6 +1733,10 @@ def cmd_run(a):
             crop_h = crop_w * 9 / 16
         crop_w, crop_h = int(crop_w) // 2 * 2, int(crop_h) // 2 * 2
         x0, y0 = (orig_w - crop_w) // 2, (orig_h - crop_h) // 2
+    a.plan["max_correction_px"] = [float(max_sx),float(max_sy)]
+    if max_sx > .02*orig_w or max_sy > .02*orig_h:
+        runlog.event("warning",stage="crop",max_x=max_sx,max_y=max_sy)
+        print("警告：安全补偿量超过画幅 2%，请复核跟踪与裁切",flush=True)
     extra = float(getattr(a, "zoom_extra", 1.0) or 1.0)
     if extra > 1.0001:
         ax_, ay_ = getattr(a, "zoom_anchor", (0.5, 0.5))
@@ -1255,7 +1750,17 @@ def cmd_run(a):
         print(f"  额外推近 {extra:.2f}x（锚点 {ax_:.2f},{ay_:.2f}）: "
               f"{crop_w}x{crop_h} -> {nw}x{nh}", flush=True)
         crop_w, crop_h, x0, y0 = nw, nh, nx, ny
+    if moving:
+        corners=np.array([[x0,y0,1],[x0+crop_w-1,y0,1],
+                          [x0,y0+crop_h-1,1],[x0+crop_w-1,y0+crop_h-1,1]],np.float64).T
+        for k,C in enumerate(Clist):
+            points=(C@corners)[:2]
+            if (points[0].min()<2 or points[1].min()<2 or
+                    points[0].max()>orig_w-3 or points[1].max()>orig_h-3):
+                raise ValueError(f"第 {k} 帧裁切超出有效采样范围，请减小平滑窗口")
     sx, sy = crop_w / out_w, crop_h / out_h
+    runlog.event("crop",x0=x0,y0=y0,width=crop_w,height=crop_h,max_x=max_sx,max_y=max_sy)
+    a.run_stage = "裁切和曝光规划"
     print(f"阶段2/4 裁切 {crop_w}x{crop_h} at ({x0},{y0}) -> {out_w}x{out_h}")
 
     # 山体掩膜
@@ -1309,12 +1814,35 @@ def cmd_run(a):
                               borderMode=cv2.BORDER_REFLECT_101)
 
     if grade:
-        grade.prepare(a, outdir, align_frame, corr, out_w, out_h)
-    reference = scene_grade.ReferenceGrade(a, files, outdir) if a.references else None
+        with runlog.stage("grade"):
+            grade.prepare(a, outdir, align_frame, corr, out_w, out_h)
+    reference = audit = None
+    if a.references:
+        if __package__:
+            from .reference_qc import Audit
+        else:
+            from reference_qc import Audit
+        audit = Audit(a)
+        with runlog.stage("reference"):
+            reference = scene_grade.ReferenceGrade(a, files, outdir)
 
     # 编码器
     ff = ffmpeg_exe(a.ffmpeg)
     master = outdir / f"master-{out_w}x{out_h}-{int(a.fps)}p.mp4"
+    if repair is not None:
+        master = master.with_name(master.stem+"_deblow.mp4")
+        if a.deblow_region:
+            _highlight_module().bounds(a.deblow_region,out_w,out_h)
+    verify_output = not a.no_compare and (a.verify if a.verify is not None else a.automatic)
+    pending = master.with_name("unchecked-" + master.name) if verify_output or repair is not None else master
+    if repair is not None:
+        _highlight_module().new_path(master)
+        _highlight_module().new_path(pending)
+    encode_to = pending
+    if staging and not a.no_master:
+        if master.exists() or master.is_symlink():
+            raise ValueError("母版已存在，请使用新输出目录")
+        encode_to = staging.stage(pending)
     common_out = ["-c:v", "libx264", "-preset", a.preset,
                   "-profile:v", "high10", "-level", str(a.level),
                   "-pix_fmt", "yuv420p10le",
@@ -1323,22 +1851,27 @@ def cmd_run(a):
                   "-color_primaries", "bt709", "-color_trc", "bt709",
                   "-colorspace", "bt709", "-color_range", "tv",
                   "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
-                  "-movflags", "+faststart", str(master)]
+                  "-movflags", "+faststart", str(encode_to)]
     vf_in = "scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p10le"
     p_master = None
     if not a.no_master:
-        p_master = subprocess.Popen([ff, "-y", "-v", "error",
+        runlog.event("encoder_start",artifact="master",width=out_w,height=out_h,fps=a.fps)
+        p_master = subprocess.Popen([ff, "-n" if repair is not None else "-y", "-v", "error",
                                      "-f", "rawvideo", "-pix_fmt", "bgr48le" if grade else "bgr24",
                                      "-s", f"{out_w}x{out_h}", "-r", str(a.fps), "-i", "-",
                                      "-vf", vf_in] + common_out,
                                     stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
+    if staging and p_master is not None:
+        staging.active.append(p_master)
+    if repair is not None and p_master is not None:
+        repair.active_encoders.append(p_master)
     cw, ch = 1920, 1080
     cmp_enc = {}
     if not a.no_compare:
         f_big, f_small = _font(30), _font(22)
         modes = ["source", "resize"] if a.panel_mode == "both" else [a.panel_mode]
-        if grade or (rows is not None and a.panel_mode == "both"):
+        if repair is not None or grade or (rows is not None and a.panel_mode == "both"):
             modes = ["resize"]
         for pm in modes:
             if pm == "source" and (alpha is not None or rows is not None):
@@ -1353,6 +1886,7 @@ def cmd_run(a):
             rate = (["-crf", "14", "-maxrate", "65M", "-bufsize", "90M",
                      "-x264-params", "mbtree=0:aq-mode=2"] if a.compare_hq else
                     ["-crf", "17", "-maxrate", "30M", "-bufsize", "60M"])
+            runlog.event("encoder_start",artifact="comparison",panel=pm,width=cw,height=ch*2,fps=a.fps)
             cmp_enc[pm] = (subprocess.Popen(
                 [ff, "-y", "-v", "error",
                  "-f", "rawvideo", "-pix_fmt", "bgr24",
@@ -1361,10 +1895,15 @@ def cmd_run(a):
                  "-c:v", "libx264", "-preset", a.preset, *rate,
                  "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
                  "-color_trc", "bt709", "-colorspace", "bt709",
-                 "-movflags", "+faststart", str(cmp_path)],
+                 "-movflags", "+faststart", str(staging.stage(cmp_path) if staging else cmp_path)],
                 stdin=subprocess.PIPE, stderr=subprocess.PIPE), cmp_path)
+            if staging:
+                staging.active.append(cmp_enc[pm][0])
+            if repair is not None:
+                repair.active_encoders.append(cmp_enc[pm][0])
     p_cmp = bool(cmp_enc)
 
+    a.run_stage = "对齐和编码"
     print(f"阶段3/4 {'对齐' if a.no_lock else '对齐 + 锁帧'} + 编码 ...", flush=True)
     half = 0 if a.no_lock else a.win // 2
     q = deque()
@@ -1378,6 +1917,7 @@ def cmd_run(a):
         if grade:
             aligned = grade.apply(aligned, k)
             if reference:
+                audit.before(k,aligned)
                 aligned = reference.apply(aligned, k)
         elif corr is not None and aligned is not None:
             aligned = apply_ev(aligned, corr[k])
@@ -1431,9 +1971,20 @@ def cmd_run(a):
             blend = alpha if a.city_monitor is None else alpha * a.lock_guard[i]
             out = np.clip(center.astype(np.float32) * (1 - blend) + mean * blend,
                           0, 65535 if grade else 255).astype(center.dtype)
+        if repair is not None:
+            out = repair.apply(out,a.fps,len(files))
+        if audit is not None:
+            audit.after(i,out)
         if p_master is not None:
             try:
-                p_master.stdin.write(out.tobytes())
+                if grade and out.dtype==np.uint16:
+                    if __package__:
+                        from .output_quality import dither_10bit
+                    else:
+                        from output_quality import dither_10bit
+                    p_master.stdin.write(dither_10bit(out).tobytes())
+                else:
+                    p_master.stdin.write(out.tobytes())
             except BrokenPipeError:
                 break
 
@@ -1444,6 +1995,8 @@ def cmd_run(a):
             lock_tag = "增稳" if alpha is None else "增稳 + 山体锁定"
             if corr is not None or (grade and grade.use_regions and grade.strength > 0):
                 lock_tag = "去闪 + " + lock_tag
+            if repair is not None:
+                lock_tag += " + 局部高光"
             if grade:
                 lock_tag += " + 调色" if a.look or reference else " + 显影"
             for pm, (proc, _p) in cmp_enc.items():
@@ -1470,8 +2023,11 @@ def cmd_run(a):
                 acc = acc - old[0]
 
         if (i + 1) % 30 == 0 or i + 1 == len(files):
+            runlog.event("progress",stage="rendering",frame=i+1,total=len(files),
+                         percent=round(100*(i+1)/len(files),2))
             print(f"  渲染 {i+1}/{len(files)}", flush=True)
 
+    a.run_stage = "编码收尾"
     print("阶段4/4 收尾 ...", flush=True)
     closers = [(p_master, "母版")] + [(pr, f"对比片 {p.name}") for pr, p in cmp_enc.values()]
     for proc, name in closers:
@@ -1480,44 +2036,94 @@ def cmd_run(a):
         proc.stdin.close()
         err = proc.stderr.read().decode("utf-8", "replace")
         code = proc.wait()
+        runlog.event("encoder_exit",artifact="master" if proc is p_master else "comparison",
+                     code=code,status="failed" if code else "success")
         if code != 0:
             print(err[-2500:])
             raise SystemExit(f"{name}编码失败 exit={code}")
 
+    if staging:
+        staging.active.clear()
+        for target in list(staging.files):
+            staging.publish(target)
+    save_shifts(outdir,shifts)
+    if moving:
+        a.plan.update(reg=reg, smooth=a.smooth)
+    a.plan["crop"] = [crop_w, crop_h, x0, y0]
+    a.plan["lock"] = alpha is not None
+    if cmp_enc and verify_output:
+        a.run_stage = "对比片复测"
+        print("正在复测对比片 ...", flush=True)
+        _, cmp_path = next(iter(cmp_enc.values()))
+        with runlog.stage("validation"):
+            qc = check_comparison(cmp_path, a.roi, len(files))
+        runlog.event("quality",status={"已测量":"measured","无改善":"unchanged","片段过短，仅检查帧数":"short"}.get(qc["status"],"blocked"),
+                     delta=qc.get("delta",{}).get("jitter_px"),
+                     flicker_delta=qc.get("delta",{}).get("flicker_ev"),
+                     frames=qc.get("frames"),coverage=qc.get("coverage"),
+                     raw_jitter=qc.get("raw",{}).get("jitter_px"),jitter=qc.get("processed",{}).get("jitter_px"),
+                     raw_flicker=qc.get("raw",{}).get("flicker_ev"),flicker=qc.get("processed",{}).get("flicker_ev"))
+        a.plan["comparison"] = qc
+        print("对比片复测", json.dumps(qc, ensure_ascii=False), flush=True)
+        if qc["status"] not in ("已测量", "无改善", "片段过短，仅检查帧数"):
+            runlog.event("blocked",reason="qc_failed")
+            a.plan["delivery"] = "复测未通过"
+            if not getattr(a,"failure_dir",None):
+                (outdir / "analysis.json").write_text(
+                    json.dumps(a.plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            raise SystemExit("复测未通过，未发布母版：" + qc["status"])
+    if repair is not None:
+        if len(repair.processor.rows)!=len(files):
+            raise ValueError("高光修复帧数不完整")
+        repair.finish(None if a.no_master else master,a.fps)
+        a.plan["deblow"] = dict(enabled=True,frames=len(files),manual=bool(a.deblow_region))
+    a.run_stage = "发布母版"
+    if not a.no_master and pending != master:
+        if repair is not None:
+            _highlight_module().publish(pending,master)
+            if pending.exists():
+                pending.unlink()
+        else:
+            if sys.platform=="win32":
+                pending.rename(master)
+            else:
+                import os
+                os.link(pending,master)
+                pending.unlink()
     # 预览副本：母版是 120 Mbps 10bit，很多机器/手机解不动，播放时掉帧会被当成「抖」。
     # 所以另出一份 4K 8bit、45 Mbps 封顶的 review 文件，专门用来在电脑和手机上看。
     if a.review and not a.no_master:
-        rv = outdir / "master-review-4k-45M.mp4"
+        rv = outdir / ("master-review-4k-45M_deblow.mp4" if repair is not None else "master-review-4k-45M.mp4")
         print(f"  预览副本: {rv.name}（4K 8bit，码率封顶 45 Mbps）", flush=True)
+        runlog.event("encoder_start",artifact="preview")
         r = subprocess.run([ff, "-y", "-v", "error", "-i", str(master),
                             "-c:v", "libx264", "-preset", "medium", "-crf", "21",
                             "-maxrate", "45M", "-bufsize", "90M",
                             "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
                             "-color_trc", "bt709", "-colorspace", "bt709",
-                            "-movflags", "+faststart", str(rv)],
+                            "-movflags", "+faststart", str(staging.stage(rv) if staging else rv)],
                            capture_output=True)
+        runlog.event("encoder_exit",artifact="preview",code=r.returncode,status="warning" if r.returncode else "success")
+        if staging and not r.returncode:
+            staging.publish(rv)
         if r.returncode != 0:
             print("  预览副本转码失败：" + r.stderr.decode("utf-8", "replace")[-800:])
-
-    np.savetxt(outdir / "shifts.csv",
-               np.c_[np.arange(len(files)), shifts[:, 0], shifts[:, 1], shifts[:, 2], shifts[:, 3]],
-               delimiter=",", header="frame,dx,dy,theta_deg,scale", comments="",
-               fmt=["%d", "%.4f", "%.4f", "%.5f", "%.7f"])
-    if moving:
-        a.plan.update(reg=reg, smooth=a.smooth)
-    a.plan["crop"] = [crop_w, crop_h, x0, y0]
-    a.plan["lock"] = alpha is not None
-    if cmp_enc and (a.verify if a.verify is not None else a.automatic):
-        print("正在复测对比片 ...", flush=True)
-        _, cmp_path = next(iter(cmp_enc.values()))
-        qc = check_comparison(cmp_path, a.roi, len(files))
-        a.plan["comparison"] = qc
-        print("对比片复测", json.dumps(qc, ensure_ascii=False), flush=True)
-        if qc["status"] in ("帧数异常", "对比片尺寸异常", "无法解码对比片"):
-            raise SystemExit(qc["status"])
-    (outdir / "analysis.json").write_text(
-        json.dumps(a.plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    a.run_stage = "参考帧复核"
+    if audit is not None:
+        audit.finish(None if a.no_master else master)
+        runlog.event("reference_qc",status=a.reference_info["judgement"],
+                     delta_e00_median=a.reference_info["delta_e00_median"],
+                     delta_e00_p90=a.reference_info["delta_e00_p90"])
+        a.plan["grade"]["reference"].update({key:a.reference_info[key] for key in
+                ("delta_e00_median","delta_e00_p90","judgement","criterion")})
+    if repair is None and not a.no_master and master.is_file() and master.stat().st_size:
+        a.plan["published"] = _cache_tools().published(master,[p for _,p in cmp_enc.values()],
+                                                       a.input_info.get("cache")=="develop")
+    a.run_stage = "写入交付报告"
+    a.plan["no_master"] = bool(a.no_master)
+    conclusions = delivery.summary(a.plan) if repair is None else []
     report = [
+        f"版本 {VERSION}",
         f"源目录: {src}",
         f"帧数: {len(files)}",
         f"母版: " + ("未出（--no-master）" if a.no_master else
@@ -1528,7 +2134,7 @@ def cmd_run(a):
                     if moving else "固定延时（锚定首帧）"),
         f"旋转: [{thetas.min():+.4f},{thetas.max():+.4f}]°   缩放 [{scales.min():.6f},{scales.max():.6f}]"
         f"（已按相似变换全量补偿）",
-        f"山体锁帧: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
+        f"山体时域锁帧（多帧混合，独立于地景配准）: {'关闭' if alpha is None else f'{a.win} 帧滑动平均，覆盖 {100*alpha.mean():.1f}%'}"
         + ("" if alpha is None or not a.band else f"（仅条带 y {a.band[0]:.2f}–{a.band[1]:.2f}）"),
         "去闪: " + (f"按 look.static 测光，强度 {grade.strength}" if grade and grade.use_regions else
                    "关闭" if corr is None else
@@ -1537,16 +2143,49 @@ def cmd_run(a):
             f"{p.name}（{'原图面积滤波' if pm == 'source' else '从成片缩小'}）"
             for pm, (_pr, p) in cmp_enc.items())),
     ]
+    if "ground_check" in a.plan:
+        report.append(_ground_message(a.plan["ground_check"]))
+    if moving:
+        endpoint = a.plan["endpoint"]
+        report.append((f"端点核对 {endpoint['method']}，偏差 {endpoint['relative_error']:.2%}"
+                       if endpoint["trusted"] else "本次未做端点核对，匹配证据不足或冲突，请人工复核"))
+        if endpoint.get("guidance"):
+            report.append(endpoint["guidance"])
     if grade:
         report.append(f"输入 {a.input_info['type']}，线性 RGB 调色，SDR 曲线 {a.plan['grade']['curve']}")
+    scene = a.plan.get("scene",{})
+    if scene.get("tracking")=="ground_contours":
+        counts = [f.contour_count for f in a.tracking_files if hasattr(f,"contour_count")]
+        evidence = f"统计 {len(counts)} 帧，地景轮廓数中位值 {np.median(counts):g}" if counts else "无可用轮廓统计"
+        report.append(f"星空/地景分层判定：{scene.get('star_samples',0)}/{scene.get('samples',0)} 个抽样符合星空特征，{evidence}。")
+        report.append("增稳以地景轮廓为依据，配准时抑制星点。几何校正作用于整幅画面，保留星体相对地景的运动。")
+        report.append("星空去闪：" + ("按 look 分区设置执行。" if grade and grade.use_regions else
+                       "关闭。" if corr is None else f"随画面校正，强度 {a.defl_strength:.2f}，未单独锁定天空。"))
     if a.city_monitor is not None:
         city = a.plan["scene"]["city"]
         report.append(f"城市光线 {city['label']}，亮灯保护峰值帧 {[e['peak'] for e in city['events']]}")
+        if city["events"]:
+            report.append("集中亮灯期间优先保留真实亮度变化，去闪减弱，闪烁指标可能不降。")
     if not moving:
-        report.append("分行补偿: " + ("开启" if rows is not None else "未启用"))
+        report.append("分行补偿: " + ("开启" if rows is not None else "关闭，未取得有效窗口或本次已禁用"))
+    if getattr(a,"input_info",{}).get("cache")=="develop":
+        _cache_tools().report(outdir,report)
+    if getattr(a,"input_info",{}).get("type")=="linear":
+        report.append(f"复用缓存，白平衡 {a.input_info.get('wb')}，核对状态 {a.input_info.get('cache_state')}")
+    if "published" in a.plan:
+        action = ("定稿将回收本次 RAW 显影缓存。" if a.plan["published"]["owned_cache"]
+                  else "本次没有自建显影缓存，外部缓存保持原样。")
+        report.append("交付选择：确认定稿 / 继续调整 / 稍后处理。"+action+"默认保留对比片，未确认前保留全部文件。")
+    if repair is None:
+        report.extend(delivery.detail(a.plan.get("reference",{})))
+        report.extend(conclusions)
+    analysis = json.dumps(a.plan,ensure_ascii=False,indent=2)
     (outdir / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
-    print("\n".join(report))
+    (outdir / "analysis.json").write_text(analysis, encoding="utf-8")
+    runlog.event("result",master=not a.no_master,comparisons=len(cmp_enc),verified=bool(cmp_enc and verify_output),
+                 frames=len(files),width=out_w,height=out_h)
     print(f"\n完成，全部输出在 {outdir}")
+    print("\n".join(report))
 
 
 # ---------------------------------------------------------------- probe
@@ -1555,7 +2194,7 @@ def cmd_probe(a):
     files = open_sequence(a)
     prepare(files, a)
     if a.mode == "moving":
-        reg, shifts, orig_w, orig_h = moving_track(files, a)
+        reg, shifts, orig_w, orig_h = moving_track(a.tracking_files, a)
 
     else:
         shifts, orig_w, orig_h, _, _ = static_track(files, a, False)
@@ -1586,19 +2225,77 @@ def cmd_probe(a):
         print(f"轨迹平滑 {a.smooth} 帧  需修正 dx [{cdx.min():+.1f},{cdx.max():+.1f}]"
               f"  dy [{cdy.min():+.1f},{cdy.max():+.1f}] px")
     exposure_plan(files, shifts, a)
+    runlog.event("result",frames=len(files),width=orig_w,height=orig_h,mode=a.mode)
 
 
 # ---------------------------------------------------------------- CLI
+def _highlight_module():
+    if __package__:
+        from . import deblow
+    else:
+        import deblow
+    return deblow
+
+
+def _highlight_options(parser):
+    parser.add_argument("--deblow-region",type=lambda text:_highlight_module().region(text),
+                        help="显式指定输出画面 x,y,w,h，像素或全部归一化")
+    parser.add_argument("--reference",type=Path,help="发光面参考静帧，与 --references 分开")
+    parser.add_argument("--target-l",type=float,default=150.)
+    parser.add_argument("--strength",default="auto",help="auto 或保留亮度系数，light/medium/strong 为 0.85/0.72/0.60，0 旁路")
+    parser.add_argument("--ground",type=float,default=.15)
+    parser.add_argument("--chroma",type=float,default=.8)
+    parser.add_argument("--texture",type=float,default=.08)
+    parser.add_argument("--report",type=Path)
+
+
+def _cache_tools():
+    if __package__:
+        from . import cache_clean
+    else:
+        import cache_clean
+    return cache_clean
+
+
 def main():
     ap = argparse.ArgumentParser(description="延时增稳 / 山体锁定 / 交付编码")
+    ap.add_argument("--version",action="version",version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    final = sub.add_parser("finalize",allow_abbrev=False,help="单组普通母版的交付决策，默认仅预览")
+    final.add_argument("--out",type=Path,required=True)
+    final.add_argument("--decision",choices=("final","adjust","later"),default=None,help="省略只预览。回收必须同时指定 --decision final --yes")
+    final.add_argument("--yes",action="store_true",help="确认定稿并回收本次生成的显影缓存")
+    final.add_argument("--remove-compare",action="store_true",help="额外移除本次对比片，须单独明确要求")
+    log = final.add_mutually_exclusive_group()
+    log.add_argument("--log-dir",type=Path)
+    log.add_argument("--no-log",action="store_true")
+    final.set_defaults(input="linear",look=None,limit=0,root=None)
+
+    cleanup = sub.add_parser("clean",allow_abbrev=False,help="预览可回收的显影缓存，仅 --yes 执行")
+    target = cleanup.add_mutually_exclusive_group(required=True)
+    target.add_argument("--out",type=Path,help="一组已完成 RAW 输出")
+    target.add_argument("--root",type=Path,help="只扫描一级输出子目录")
+    cleanup.add_argument("--develop-only",action="store_true",help="仅回收已核实的显影 NPY（唯一模式）")
+    cleanup.add_argument("--yes",action="store_true",help="确认回收")
+    log = cleanup.add_mutually_exclusive_group()
+    log.add_argument("--log-dir",type=Path)
+    log.add_argument("--no-log",action="store_true")
+    cleanup.set_defaults(input="linear",look=None,limit=0)
 
     def add_common(p):
         p.add_argument("source", type=Path, help="图片序列目录（只读）")
         tl_media.add_input(p)
+        p.add_argument("--cache-source",type=Path,help="原片迁移后指定核对目录")
+        p.add_argument("--allow-cache-mismatch",action="store_true",help="显式接受原片或参数不符，保留缓存实际参数")
+        p.add_argument("--margin",type=float,help="仅核对已有缓存的预留边距")
+        p.add_argument("--align",type=float,nargs=4,help="仅核对已有缓存的对齐区域")
         p.add_argument("--scene", default="auto", choices=("auto","nature","city","stars","neutral"),
                        help="参考图过渡策略，自动识别、自然、城市、星空或按时间平滑")
-        p.add_argument("--references", type=Path, help="与原片同名的调色 JPG 或其独立目录")
+        p.add_argument("--references", type=Path, help="调色 JPG 或独立目录")
+        p.add_argument("--ref-at",action="append",help="按参考图文件名顺序指定 first、last 或 0 基帧号，可重复或逗号分隔")
+        p.add_argument("--ref-match",choices=("auto","name","single","index","exif"),default="auto")
+        p.add_argument("--ref-time-tolerance",type=float,default=2.,help="匹配拍摄时间时容差秒数，默认 2")
         p.add_argument("--limit", type=int, default=0)
         p.add_argument("--roi", nargs=4, type=float, default=None,
                        help="配准用 ROI（归一化 x0 y0 x1 y1），必须落在真实地形上")
@@ -1654,7 +2351,18 @@ def main():
     add_common(inspect)
     inspect.set_defaults(func=cmd_inspect)
 
-    r = sub.add_parser("run", help="出母版 + 对比片")
+    v = sub.add_parser("deblow",allow_abbrev=False,help="明确要求时处理成品视频的局部高光")
+    v.add_argument("--in",dest="source",type=Path,required=True)
+    v.add_argument("--out",type=Path,required=True)
+    v.add_argument("--ffmpeg")
+    log = v.add_mutually_exclusive_group()
+    log.add_argument("--log-dir",type=Path)
+    log.add_argument("--no-log",action="store_true")
+    _highlight_options(v)
+    v.set_defaults(look=None,limit=0,input="video")
+    r = sub.add_parser("run", allow_abbrev=False, help="出母版 + 对比片")
+    r.add_argument("--deblow",action="store_true",help="显式启用单个发光面高光压缩")
+    _highlight_options(r)
     add_common(r)
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--raw-width", type=int, default=0, help="RAW 中间缓存宽度，默认保留原始分辨率")
@@ -1689,6 +2397,29 @@ def main():
     p.set_defaults(func=cmd_probe)
 
     a = ap.parse_args()
+    if a.cmd in ("clean","finalize"):
+        a.source = a.out or a.root
+        if not a.log_dir:
+            a.no_log = True
+    with runlog.session(a,VERSION):
+        return _dispatch(ap,a)
+
+
+def _dispatch(ap,a):
+    if a.cmd=="finalize":
+        return _cache_tools().finalize(a)
+    if a.cmd=="clean":
+        return _cache_tools().clean(a)
+    if a.cmd=="deblow":
+        return _highlight_module().video(a,ffmpeg_exe(a.ffmpeg))
+    if a.cmd in ("inspect","probe","run"):
+        if not a.references and (a.ref_at or a.ref_match!="auto" or a.ref_time_tolerance!=2.):
+            ap.error("参考图定位参数需要 --references")
+        if not math.isfinite(a.ref_time_tolerance) or a.ref_time_tolerance<0:
+            ap.error("--ref-time-tolerance 需为非负秒数")
+    if a.cmd=="run" and not a.deblow and a.deblow_region is None:
+        if a.reference or a.report or a.strength!="auto" or (a.target_l,a.ground,a.chroma,a.texture)!=(150.,.15,.8,.08):
+            ap.error("高光参数需明确指定 --deblow 或 --deblow-region；整段仿色使用 --references")
     if a.limit < 0 or getattr(a, "raw_width", 0) < 0:
         ap.error("帧数和显影宽度应非负")
     if a.cmd == "develop":

@@ -26,6 +26,18 @@ import sys
 from collections import deque
 from pathlib import Path
 
+VERSION = "timelapse-stabilizer review-v11-revised.1"
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--version"]:
+        print(VERSION)
+        raise SystemExit(0)
+    if __package__:
+        from .bootstrap import prepare
+    else:
+        from bootstrap import prepare
+    prepare()
+
 import cv2
 import numpy as np
 
@@ -41,7 +53,6 @@ try:
 except ImportError:  # 允许直接指定系统 ffmpeg
     imageio_ffmpeg = None
 
-VERSION = "review-v11-revised"
 PROXY_W = 1920          # 配准用的代理宽度
 MARGIN = 24             # 四边安全边距（原始像素）
 SAMPLE_EVERY = 12       # 中值采样间隔（帧）
@@ -216,6 +227,7 @@ def build_mask(samples, band=None):
 def _font(size):
     from PIL import ImageFont
     for path in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf",
+                 "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Light.ttc",
                  "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"):
         try:
             return ImageFont.truetype(path, size)
@@ -227,6 +239,11 @@ def _font(size):
 def tag_panel(img, title, sub, f_big, f_small):
     from PIL import Image, ImageDraw
     pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    if bytes(f_big.getmask("原")) == bytes(f_big.getmask("始")):
+        for label, english in (("原始素材", "Original"), ("增稳", "Stabilized"),
+                               ("山体锁定", "Locked"), ("去闪", "Deflicker"),
+                               ("局部高光", "Highlights"), ("调色", "Grade"), ("显影", "RAW")):
+            title = title.replace(label, english)
     d = ImageDraw.Draw(pil)
     d.text((18, 12), title, font=f_big, fill=(255, 255, 255), stroke_width=4, stroke_fill=(0, 0, 0))
     d.text((18, 52), sub, font=f_small, fill=(225, 225, 225), stroke_width=3, stroke_fill=(0, 0, 0))
@@ -2257,7 +2274,35 @@ def _cache_tools():
     return cache_clean
 
 
+def doctor():
+    """Check the actual Python modules and encoder before processing a sequence."""
+    import av
+    import rawpy
+    import scipy
+    import PIL
+
+    print(VERSION, sys.executable)
+    for module in (cv2, np, scipy, PIL, rawpy, av):
+        print(module.__name__, module.__version__)
+    tl_media.engine()
+    print("RAW engine OK")
+    ff = ffmpeg_exe(None)
+    for pixel_format in ("yuv420p", "yuv420p10le"):
+        result = subprocess.run(
+            [ff, "-v", "error", "-f", "lavfi", "-i", "color=size=64x64,format=" + pixel_format,
+             "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "+" + pixel_format,
+             "-vf", "format=" + pixel_format, "-f", "null", "-"],
+            capture_output=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError(f"FFmpeg 编码测试失败 {pixel_format}：{result.stderr.decode(errors='replace')}")
+    print("FFmpeg libx264 8/10 bit OK", ff)
+    font = _font(30)
+    print("中文标注" if bytes(font.getmask("原")) != bytes(font.getmask("始")) else "使用英文标注")
+
+
 def main():
+    if sys.argv[1:] == ["doctor"]:
+        return doctor()
     ap = argparse.ArgumentParser(description="延时增稳 / 山体锁定 / 交付编码")
     ap.add_argument("--version",action="version",version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)

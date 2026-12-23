@@ -16,6 +16,17 @@ HASHES = {
 TARGET = Path(__file__).resolve().parent / "_raw_engine"
 
 
+def download(name):
+    for attempt in range(2):
+        try:
+            with urlopen(f"{BASE}/{name}", timeout=30) as response:
+                return response.read(2**20)
+        except (OSError, HTTPException):
+            if attempt:
+                raise
+            print(f"{name} 下载中断，正在重试…", file=sys.stderr)
+
+
 def ensure_installed():
     if all((TARGET / name).is_file() for name in (*HASHES, "__init__.py")):
         return
@@ -24,8 +35,7 @@ def ensure_installed():
         with TemporaryDirectory(dir=TARGET.parent) as folder:
             source = Path(folder)
             for name, digest in HASHES.items():
-                with urlopen(f"{BASE}/{name}", timeout=30) as response:
-                    data = response.read(2**20)
+                data = download(name)
                 if hashlib.sha256(data).hexdigest() != digest:
                     raise ValueError(f"{name} SHA-256 校验失败")
                 (source / name).write_bytes(data)

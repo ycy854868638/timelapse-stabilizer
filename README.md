@@ -39,7 +39,13 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 - 算法在整幅图寻找分散的稳定点，`--roi` 用于原有全局配准和测光。大面积同步运动或背景纹理很少时，检查直线、屋顶或山脊是否变形。有问题时用 `--no-row-stabilize` 对照。启用后对比片下栏取自同一处理画面，`both` 合并为一条。
 - 查看 analysis.json 的 `row_stabilization`。窗口帧号从 0 开始，end 不包含在内。before_px 和 after_px 为留出点在代理图上的逐帧位移均方根的中位数。验收时另看主体局部及问题时段，避免全片统计掩盖短时跳动。
 
-## 安装
+## 首次运行
+
+把技能解压到可写目录。在技能根目录用 Windows PowerShell 执行 `.\start.ps1 doctor`，macOS 执行 `sh start.sh doctor`。首次运行需访问 PyPI 和 GitHub。启动器校验 uv，准备 Python 3.12 和独立的 `.runtime`，检查 RAW 模块及 FFmpeg 8 位和 10 位编码。Windows x64 使用已验证的依赖版本。后续复用环境。macOS 和 Windows ARM64 待实机验证。
+
+执行下文示例时，Windows 将 `python scripts/timelapse.py` 替换为 `.\start.ps1`，macOS 替换为 `sh start.sh`。可直接运行任务，缺少依赖时会自动安装，独立视频修复和 doctor 会准备 PyAV。已有 Python 可沿用原命令。若首次联网中断，恢复网络后重试。缺少中文字体时对比片使用英文标注。
+
+## 手动安装（可选）
 
 ```bash
 python -m pip install -r requirements.txt

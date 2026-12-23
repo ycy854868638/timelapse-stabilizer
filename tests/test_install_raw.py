@@ -29,8 +29,8 @@ def response(): pass
             with patch.object(install_raw, "TARGET", target), patch.object(
                 install_raw, "HASHES", hashes
             ), patch.object(install_raw, "urlopen") as download:
-                download.side_effect = [TimeoutError(), io.BytesIO(sequence), io.BytesIO(b"bad"),
-                                        io.BytesIO(sequence), io.BytesIO(plan)]
+                download.side_effect = [TimeoutError(), TimeoutError(), io.BytesIO(sequence), io.BytesIO(b"bad"),
+                                        TimeoutError(), io.BytesIO(sequence), io.BytesIO(plan)]
                 with self.assertRaises(SystemExit):
                     install_raw.ensure_installed()
                 with self.assertRaisesRegex(SystemExit, "SHA-256"):

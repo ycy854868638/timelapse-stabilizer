@@ -26,7 +26,7 @@ def prepare():
                 import venv
                 venv.create(RUNTIME, with_pip=True)
             except (ImportError, OSError, subprocess.SubprocessError) as exc:
-                raise SystemExit(f"请改用 start.ps1 或 start.sh 创建环境：{exc}") from exc
+                raise SystemExit(f"请改用 start.cmd 或 start.sh 创建环境：{exc}") from exc
         raise SystemExit(subprocess.call([str(PYTHON), str(ROOT / "scripts/timelapse.py"), *sys.argv[1:]]))
 
     command = [sys.executable, "-m", "pip"]

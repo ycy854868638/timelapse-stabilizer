@@ -41,9 +41,9 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 
 ## 首次运行
 
-把技能解压到可写目录。在技能根目录用 Windows PowerShell 执行 `.\start.ps1 doctor`，macOS 执行 `sh start.sh doctor`。首次运行需访问 PyPI 和 GitHub。启动器校验 uv，准备 Python 3.12 和独立的 `.runtime`，检查 RAW 模块及 FFmpeg 8 位和 10 位编码。Windows x64 使用已验证的依赖版本。后续复用环境。macOS 和 Windows ARM64 待实机验证。
+把技能解压到可写目录。在技能根目录用 Windows PowerShell 执行 `.\start.cmd doctor`，macOS 执行 `sh start.sh doctor`。首次运行需访问 PyPI 和 GitHub。启动器校验 uv，准备 Python 3.12 和独立的 `.runtime`，检查 RAW 模块及 FFmpeg 8 位和 10 位编码。Windows x64 使用已验证的依赖版本。后续复用环境。macOS 和 Windows ARM64 待实机验证。
 
-执行下文示例时，Windows 将 `python scripts/timelapse.py` 替换为 `.\start.ps1`，macOS 替换为 `sh start.sh`。可直接运行任务，缺少依赖时会自动安装，独立视频修复和 doctor 会准备 PyAV。已有 Python 可沿用原命令。若首次联网中断，恢复网络后重试。缺少中文字体时对比片使用英文标注。
+执行下文示例时，Windows 将 `python scripts/timelapse.py` 替换为 `.\start.cmd`，macOS 替换为 `sh start.sh`。可直接运行任务，缺少依赖时会自动安装，独立视频修复和 doctor 会准备 PyAV。已有 Python 可沿用原命令。若首次联网中断，恢复网络后重试。缺少中文字体时对比片使用英文标注。
 
 ## 手动安装（可选）
 

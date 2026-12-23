@@ -2,15 +2,13 @@
 
 ## 安装与来源
 
-当前本地版已装入显影和调色模块。沿用已安装 rawpy 的 Python 环境即可。JPG、PNG、TIFF 没有指定 `--look` 时只需要原有依赖。单独安装时，在本技能根目录执行以下命令。
+RAW 或 `--look` 请先在技能根目录安装依赖。
 
-```powershell
+```bash
 python -m pip install -r requirements-raw.txt
-python scripts/install_raw.py "D:/工具/raw-timelapse"
-python tests/test_media.py
 ```
 
-显影与调色复用 [RobertYang145635/raw-timelapse](https://github.com/RobertYang145635/raw-timelapse) 的 `skills/raw-timelapse/scripts/sequence.py` 和 `plan.py`。安装器从可信的本地副本读取这两个文件，调整模块导入及线程设置，放在 `scripts/_raw_engine`。该目录作为本地依赖排除在 Git 外。独立安装时可传入仓库根目录或技能目录。脚本不会从素材目录加载代码。测试使用自行生成的拜耳 DNG，编码数据送入空输出，不写视频。
+首次需要显影模块时自动从 [raw-timelapse](https://github.com/RobertYang145635/raw-timelapse/tree/49f5f5507f1317c10e6c6632f6affb419622809b) 下载 sequence.py 和 plan.py，分别校验 SHA-256，调整导入和线程设置后安装到 `scripts/_raw_engine`，随后继续任务。该目录需可写，已安装的模块会直接复用。可提前执行 `python scripts/install_raw.py`。网络受限时用 `python scripts/install_raw.py "D:/工具/raw-timelapse"` 从可信本地副本安装。用 `python tests/test_media.py` 验证。
 
 ## 素材入口
 

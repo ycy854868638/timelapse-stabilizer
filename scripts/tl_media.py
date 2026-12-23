@@ -15,21 +15,22 @@ import cv2
 import numpy as np
 
 if __package__:
-    from . import runlog, cache_guard
+    from . import runlog, cache_guard, install_raw
 else:
-    import runlog, cache_guard
+    import runlog, cache_guard, install_raw
 
 RAW_EXT = set("3fr arw cr2 cr3 dng erf fff iiq kdc mef mos mrw nef nrw orf pef raf raw rw2 rwl sr2 srf srw x3f".split())
 
 
 def engine():
+    install_raw.ensure_installed()
     try:
         if __package__:
             from ._raw_engine import sequence, plan
         else:
             from _raw_engine import sequence, plan
     except ModuleNotFoundError as exc:
-        raise SystemExit(f"缺少 {exc.name}。安装 requirements.txt 后，用 scripts/install_raw.py 指定本地 raw-timelapse 目录。") from exc
+        raise SystemExit(f"缺少 {exc.name}。请运行 python -m pip install -r requirements-raw.txt。") from exc
     return sequence, plan
 
 

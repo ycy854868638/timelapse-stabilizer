@@ -45,13 +45,13 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 python -m pip install -r requirements.txt
 ```
 
-RAW 和 `--look` 使用 [raw-timelapse](https://github.com/RobertYang145635/raw-timelapse) 的显影、测光和调色模块。已配置的本地版可直接使用。首次从 Git 安装时，另需在本技能目录执行以下命令，指向可信的上游本地副本。
+RAW 或 `--look` 请先在技能根目录安装依赖。
 
 ```bash
 python -m pip install -r requirements-raw.txt
-python scripts/install_raw.py "D:/工具/raw-timelapse"
-python tests/test_media.py
 ```
+
+首次需要显影模块时自动从 [raw-timelapse](https://github.com/RobertYang145635/raw-timelapse/tree/49f5f5507f1317c10e6c6632f6affb419622809b) 下载 sequence.py 和 plan.py，分别校验 SHA-256，调整导入和线程设置后安装到 `scripts/_raw_engine`，随后继续任务。该目录需可写，已安装的模块会直接复用。可提前执行 `python scripts/install_raw.py`。网络受限时用 `python scripts/install_raw.py "D:/工具/raw-timelapse"` 从可信本地副本安装。用 `python tests/test_media.py` 验证。
 
 ## 用法
 

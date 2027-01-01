@@ -21,7 +21,7 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 
 | selected_mode | 行为 |
 |---|---|
-| static | 锚定首帧。自动模式只做对齐。用户指定 `--mode static` 时沿用山体锁帧，带 `--no-lock` 可关闭 |
+| static | 锚定首帧。手动指定固定机位也默认不锁山。确认蒙版后用 `--lock` 或指定 `--band` |
 | moving | 保留运镜，平滑轨迹。根据画面运动选择 grid、ecc 或 lk，移动模式不锁山 |
 | uncertain | 跟踪证据不足、轻微漂移、帧数少于 8 或运动不规则。自动模式在编码前停止，确认意图后加 `--mode static` 或 `--mode moving` |
 
@@ -29,7 +29,7 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 
 `run` 执行相同决策，按安全裁切检查平滑参数。自动窗口造成画幅不足时尝试较短窗口。自动选择 grid 后跟踪点不足可重试 lk。手动指定的窗口和配准器不自动替换。识别为大幅转向时允许缩放换向。
 
-自动模式生成对比片时默认复测第一条对比片。上下栏都从视频重新跟踪地物，对相邻帧位移做 σ12 帧高通，计算水平及垂直标准差的平方和开方。跟踪点附近的亮度变化以 EV 表示，做 σ5 帧高通。复测覆盖率低于 90% 或少于 12 帧时不报告稳定性数值。结果只反映区域内的全局运动，强视差、运动物体和编码压缩都会影响估计。输出警告后保留结果供复核。
+默认复测解码后的母版与同裁切范围的原片。仅生成对比片时复测第一条对比片的上下栏。只要母版时使用 `--no-compare --verify`，单独指定 `--no-compare` 会跳过画质复测。在两个画面中重新跟踪地物，对相邻帧位移做 σ12 帧高通，计算水平及垂直标准差的平方和开方。跟踪点附近的亮度变化以 EV 表示，做 σ5 帧高通。复测覆盖率低于 90% 或少于 12 帧时不报告稳定性数值。结果只反映区域内的全局运动，强视差、运动物体和编码压缩都会影响估计。输出警告后保留结果供复核。
 
 ## 固定延时的分行增稳
 
@@ -41,9 +41,9 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 
 ## 首次运行
 
-把技能解压到可写目录。在技能根目录用 Windows PowerShell 执行 `.\start.cmd doctor`，macOS 执行 `sh start.sh doctor`。首次运行需访问 PyPI 和 GitHub。启动器校验 uv，准备 Python 3.12 和独立的 `.runtime`，检查 RAW 模块及 FFmpeg 8 位和 10 位编码。Windows x64 使用已验证的依赖版本。后续复用环境。macOS 和 Windows ARM64 待实机验证。
+把技能解压到可写目录。初次安装完整依赖时，在技能根目录用 Windows PowerShell 执行 `.\start.cmd deblow --help`，macOS 执行 `sh start.sh deblow --help`。这一步只准备依赖并显示帮助，不处理素材。随后执行同一启动器的 `doctor` 子命令。首次运行需访问 PyPI 和 GitHub。启动器校验 uv，准备 Python 3.12 和独立的 `.runtime`，检查 RAW 模块及 FFmpeg 8 位和 10 位编码。Windows x64 使用已验证的依赖版本。后续复用环境。macOS 和 Windows ARM64 待实机验证。
 
-执行下文示例时，Windows 将 `python scripts/timelapse.py` 替换为 `.\start.cmd`，macOS 替换为 `sh start.sh`。可直接运行任务，缺少依赖时会自动安装，独立视频修复和 doctor 会准备 PyAV。已有 Python 可沿用原命令。若首次联网中断，恢复网络后重试。缺少中文字体时对比片使用英文标注。
+执行下文示例时，Windows 将 `python scripts/timelapse.py` 替换为 `.\start.cmd`，macOS 替换为 `sh start.sh`。可直接运行任务，缺少依赖时会自动安装，独立视频修复会准备 PyAV。`doctor` 检查 Python 包，不会补装缺少的包，但可能首次下载 RAW 模块。离线检查需事先准备好环境和 RAW 模块，再设置 `TIMELAPSE_OFFLINE=1`，用已安装依赖的 Python 运行 `python scripts/timelapse.py doctor`。已有 Python 可沿用原命令。若首次联网中断，恢复网络后重试。缺少中文字体时对比片使用英文标注。
 
 ## 手动安装（可选）
 
@@ -99,20 +99,24 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 | `--no-scale-monotone` | 关 | 仅 moving：关掉缩放单调化 |
 | `--redetect` | 30 | 仅 moving：每隔多少帧重提特征，抑制累积漂移（`lk` 用） |
 | `--width` / `--height` | 3840 / 2160 | 输出分辨率 |
-| `--fps` | 30 | 成片帧率 |
+| `--fps` | 30 | 成片帧率，也支持 `24000/1001` 等分数 |
+| `--allow-upscale` | 关 | 明确允许母版超过裁切后的可用像素 |
 | `--bitrate` | `120M` | 母版码率 |
 | `--level` | `6.2` | H.264 level |
 | `--preset` | `medium` | x264 速度档 |
 | `--panel-mode` | `source` | source 用原图面积滤波再增稳，resize 从母版画面缩小，both 同时输出 |
 | `--win` | 21 | 山体平均窗口（帧），跳得厉害就加大 |
-| `--no-lock` | 关 | 跳过山体锁帧 |
+| `--lock` / `--no-lock` | 不锁帧 | 固定机位显式开启或关闭山体锁帧 |
+| `--exclude X0 Y0 X1 Y1` | 无 | 排除干扰区，使用归一化坐标，可重复 |
+| `--pan-ease-allow-turnback` | 关 | 使用 `--pan-ease` 时允许匀化折返轨迹 |
 | `--band y0 y1` | 无 | 只在该纵向条带（0–1）内锁帧。山脊窄、下方是流动云海时必须用，否则整片云海会被时域平均糊掉 |
 | `--deflicker` / `--no-deflicker` | 自动 | 强制开启或关闭全局曝光和颜色校正 |
 | `--defl-strength` | 自动 | 0 至 1，显式指定时覆盖自动估计。--no-deflicker 优先 |
 | `--defl-sigma` | 10 | 去闪低通核（帧），小于 5 会把测量噪声也当闪来改 |
 | `--defl-limit` | `0.5` | 单帧最大校正（EV） |
 | `--no-compare` | 关 | 不生成对比片 |
-| `--verify` / `--no-verify` | auto 模式启用 | 复测第一条编码后的对比片 |
+| `--verify` / `--no-verify` | 除 `--no-compare` 外默认开启 | 复测解码母版，无母版时复测对比片 |
+| `--accept-quality` | 关 | 用户明确接受未复测或画质告警时允许保留正式母版 |
 | `--compare-hq` | 关 | 码率上限由 30 提升至 65 Mbps，便于检查密集楼群和弱闪烁 |
 | `--review` | 关 | 母版之外再压一份 4K 8bit、45 Mbps 的 review 文件。120 Mbps 10bit 母版在不少机器/手机上解码跟不上，播放掉帧会被误判成抖动 |
 
@@ -146,7 +150,7 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 - 源是 8bit 进 10bit 容器不会变出更多精度，价值在编码端量化空间，天空渐变更难起色带
 - High 10 显卡硬解不了，靠播放器软解或平台转码
 - 掩膜按天际线切，山脊正上方贴着峰顶的云会被轻微抹平
-- 云海当主体时不能默认锁帧，必须 `--band` 或 `--no-lock`；`--band` 对已压到亚像素级的素材收益很小（实测 200 帧：山脊闪烁 −3.9%、锐度 −1.1%）
+- 云海当主体时建议保持默认不锁帧，确需锁山时用 `--band` 限定范围；`--band` 对已压到亚像素级的素材收益很小（实测 200 帧：山脊闪烁 −3.9%、锐度 −1.1%）
 - 分区去闪使用固定矩形与羽化。光斑移动、复杂轮廓和明显视差需要逐镜头复核
 - moving 模式不做山体锁帧，山脊自身的 seeing 抖动压不到亚像素；`--smooth` 会吃画幅（合成测试里平滑后只剩 3750×2108，出不了 4K），脚本会直接报可用尺寸
 - 全局相似变换只能减轻滚动快门错位和前飞视差。
@@ -172,7 +176,7 @@ python scripts/timelapse.py run "D:/素材/延时01" --out "D:/交付/x" --defli
 
 用 python scripts/timelapse.py --version 核对版本。自动移动模式在 960 宽代理上抽取最多 7 对相邻帧，以区域角点拟合作对照，比较 Grid 和 ECC 在中心与四个分区的位移偏差。至少一半抽样且覆盖七成有效对照、中位偏差不超过 25% 才参与选择。最终首末互配按原图中心计算，以相互一致的唯一多数估计复核，冲突无多数时保留人工复核标志，可信偏差超过 25% 则在编码前退出。星空地景跨度另按 1920 宽抽样比较。单次自检无法证明全程无漂移。
 
-参考图转到 sRGB 后只对拟合样本做画幅对齐。480 像素宽样本拟合分位数基础曲线与 33³ 三维色表，不能还原任意局部蒙版。复测告警返回非零，保留诊断和未发布文件。
+参考图转到 sRGB 后只对拟合样本做画幅对齐。480 像素宽样本拟合分位数基础曲线与 33³ 三维色表，不能还原任意局部蒙版。普通母版以 `analysis.json` 的 `published` 为交付依据。进程正常退出也可能只保留 `unchecked-` 文件。未复测或画质告警时，先核对 `quality` 和 `delivery_decision`，不要把未发布文件当成成片。只有用户明确接受风险后才可用 `--accept-quality` 另存重跑。该参数不能跳过完整性检查。
 
 实拍回归由豆包设置 TIMELAPSE_REVIEW_ROOT 为新输出父目录，再运行 python tests/test_review_v3.py -v。按版本、机位、帧数和场景定位 02、06 默认未仿色完整输出。多份候选可设 TIMELAPSE_REVIEW_02 和 TIMELAPSE_REVIEW_06 指定子目录。未设置时跳过两项实拍检查，跳过不算验收通过。母版规格另查实际码流。
 

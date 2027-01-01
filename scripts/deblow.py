@@ -116,6 +116,21 @@ def core_luma(img,box):
     return float(np.percentile(cv2.cvtColor(_byte(part),cv2.COLOR_BGR2Lab)[...,0],60))
 
 
+def _ellipse_mask(patch_shape, box, x0, y0, cy, rx, ry, sigma):
+    """Float feather footprint. Pure geometry, shared by every quantisation path."""
+    _h, _w = patch_shape[:2]
+    x, y, w, h = box
+    small = np.zeros((math.ceil(_h/4), math.ceil(_w/4)), np.float32)
+    cv2.ellipse(small, (round((x-x0+.5*w)/4), round((y-y0+cy*h)/4)),
+                (max(1, round(rx*w/4)), max(1, round(ry*h/4))), 0, 0, 360, 1., -1)
+    # Keep the feather attached to the box instead of leaking Gaussian tails
+    # across the whole frame for small boxes, then compact the tiny tail.
+    radius = min(max(w, h)*sigma, .45*min(w, h))
+    small = cv2.GaussianBlur(small, (0, 0), max(.5, radius/4))
+    mask = cv2.resize(small, (_w, _h), interpolation=cv2.INTER_LINEAR)
+    return np.clip((mask-.005)/.995, 0, 1)
+
+
 def compress(img,box,lc,scale,reference,options):
     # All corrections, including ground spill, go to zero at unity gain.
     if scale>=1-1e-6 or lc<=0:
@@ -130,13 +145,11 @@ def compress(img,box,lc,scale,reference,options):
     lab = cv2.cvtColor(patch.astype("f")/maximum,cv2.COLOR_BGR2Lab)
     L = lab[...,0]
     def ellipse(cy,rx,ry,sigma):
-        small = np.zeros((math.ceil(len(patch)/4),math.ceil(patch.shape[1]/4)),np.float32)
-        cv2.ellipse(small,(round((x-x0+.5*w)/4),round((y-y0+cy*h)/4)),
-                    (max(1,round(rx*w/4)),max(1,round(ry*h/4))),0,0,360,1.,-1)
-        small = cv2.GaussianBlur(small,(0,0),max(.5,max(w,h)*sigma/4))
-        return cv2.resize(small,(patch.shape[1],patch.shape[0]))
+        return _ellipse_mask(patch.shape, box, x0, y0, cy, rx, ry, sigma)
     u = np.clip((L*2.55-.55*lc)/(.45*lc),0,1)
-    weight = u*u*(3-2*u)*np.minimum(1.4*ellipse(.56,.62,.78,.10),1.)
+    # Spread the footprint far enough that an 8-bit ramp cannot jump by two
+    # codes per pixel at the manual-box boundary. The core remains at scale.
+    weight = u*u*(3-2*u)*np.minimum(1.4*ellipse(.56,.62,.78,.16),1.)
     amount = min(1.,(1-scale)/.14)
     L *= np.power(scale,weight)
     if reference is not None:

@@ -88,46 +88,173 @@ def _solve(p, motion, h, w):
     return (arr - gaussian_filter1d(arr, min(11, len(arr)/4), axis=0)) * taper[None, :, None, None]
 
 
-def _window(seq, mid):
+def _holdout_mask(points, w, h):
+    """按空间分块留出约五分之一角点，避免验证点集中在单一高度或一侧。"""
+    cols = max(2, min(12, int(round(w/80))))
+    rows = max(2, min(10, int(round(h/60))))
+    bx = np.clip((points[:, 0]/w*cols).astype(int), 0, cols-1)
+    by = np.clip((points[:, 1]/h*rows).astype(int), 0, rows-1)
+    block = by*cols + bx
+    order = np.lexsort((points[:, 1], points[:, 0], block))
+    test = np.zeros(len(points), dtype=bool)
+    for value in np.unique(block):
+        indices = order[block[order] == value]
+        test[indices[4::5]] = True
+    if test.sum() < 4:
+        test[order[4::5]] = True
+    return test
+
+
+def _point_loss(delta, eligible):
+    loss = np.minimum(np.sum(delta**2, axis=2), 4.)
+    out = np.full(loss.shape[1], np.nan, dtype=np.float64)
+    selected = loss[:, eligible]
+    if selected.size:
+        for j in range(selected.shape[1]):
+            column = selected[:, j]
+            finite = np.isfinite(column)
+            if finite.any():
+                out[j] = np.mean(column[finite])
+    return out[np.isfinite(out)]
+
+
+def _window_metrics(delta, points, eligible, w, h):
+    loss = np.minimum(np.sum(delta**2, axis=2), 4.)
+    selected = loss[:, eligible]
+    point = np.full(selected.shape[1], np.nan, dtype=np.float64)
+    for j in range(selected.shape[1]):
+        column = selected[:, j]
+        finite = np.isfinite(column)
+        if finite.any():
+            point[j] = np.mean(column[finite])
+    valid = np.isfinite(point)
+    if not valid.any():
+        return dict(median=np.inf, p95=np.inf, regions={}, worst_time=np.inf)
+    values = np.sqrt(point[valid])
+    pts = points[eligible][valid]
+    regions = {}
+    bx = (pts[:, 0] >= w/3).astype(int) + (pts[:, 0] >= 2*w/3).astype(int)
+    by = (pts[:, 1] >= h*.5).astype(int)
+    partition = by*3 + bx
+    for key in range(6):
+        mask = partition == key
+        if mask.sum() >= 3:
+            regions[key] = dict(count=int(mask.sum()),
+                                median=float(np.median(values[mask])),
+                                p95=float(np.percentile(values[mask], 95)))
+    frame = np.full(selected.shape[0], np.nan, dtype=np.float64)
+    for i in range(selected.shape[0]):
+        finite = np.isfinite(selected[i])
+        if finite.any():
+            frame[i] = np.mean(selected[i, finite])
+    usable = np.isfinite(frame)
+    temporal = []
+    if usable.any():
+        indices = np.flatnonzero(usable)
+        chunks = min(4, max(1, len(indices)//4))
+        for group in np.array_split(indices, chunks):
+            if len(group):
+                temporal.append(float(np.sqrt(np.mean(frame[group]))))
+    return dict(median=float(np.median(values)), p95=float(np.percentile(values, 95)),
+                regions=regions, worst_time=max(temporal) if temporal else np.inf)
+
+
+def _quality_ok(after, before, baseline):
+    """Typical residual, P95, every supported region and worst time all must not degrade."""
+    values = (after["median"], after["p95"], after["worst_time"],
+              before["median"], before["p95"], before["worst_time"],
+              baseline["median"], baseline["p95"], baseline["worst_time"])
+    if not all(np.isfinite(v) for v in values):
+        return False
+    typical = min(before["median"], baseline["median"])
+    if typical < .08 or after["median"] > .85*typical:
+        return False
+    if after["p95"] > max(.95*before["p95"], .04):
+        return False
+    if after["p95"] > max(1.02*baseline["p95"], .06):
+        return False
+    for key, region in after["regions"].items():
+        old = before["regions"].get(key)
+        base = baseline["regions"].get(key)
+        if old is None:
+            continue
+        if region["p95"] > max(.95*old["p95"], .035):
+            return False
+        if base is not None and region["p95"] > max(1.05*base["p95"], .05):
+            return False
+    if after["worst_time"] > max(.95*before["worst_time"], .04):
+        return False
+    if after["worst_time"] > max(1.02*baseline["worst_time"], .06):
+        return False
+    return True
+
+
+def _edge_ok(field, limit=5., bend=.05):
+    """Keep extrapolated frame edges within bounds and free of abrupt row bending."""
+    if not np.isfinite(field).all():
+        return False
+    edge = np.stack([field[:, :, 0] - field[:, :, 1],
+                     field[:, :, 0] + field[:, :, 1]])
+    return abs(edge).max() <= limit and abs(np.diff(edge, axis=2)).max() <= bend
+
+
+def _fit_window(seq, mid):
     h, w = seq[0].shape
     data = _tracks(seq, mid)
     if data is None or len(data[0]) < 60:
-        return None
+        return dict(accepted=False, reason="tracks")
     p, offsets = data
-    # 验证点不参与选邻居或拟合。
-    test = np.zeros(len(p), dtype=bool)
-    test[np.argsort(p[:, 1], kind="stable")[4::5]] = True
+    # 验证点按空间分块留出，不参与选邻居或拟合。
+    test = _holdout_mask(p, w, h)
     train, v = p[~test], offsets[:, ~test]
     keep = _consistent(train, v)
     train, v = train[keep], v[:, keep]
     if len(train) < 50 or np.ptp(train[:, 1]) < h*.16 or np.ptp(train[:, 0]) < w*.36:
-        return None
+        return dict(accepted=False, reason="geometry")
     model = _solve(train, v, h, w)
     # 排除几何突变和只剩全局平移的情况。
-    edge = np.stack([model[:, :, 0] - model[:, :, 1], model[:, :, 0] + model[:, :, 1]])
-    if not np.isfinite(edge).all() or abs(edge).max() > 5 or abs(np.diff(edge, axis=2)).max() > .05:
-        return None
+    if not _edge_ok(model):
+        return dict(accepted=False, reason="edge")
     if np.max(np.std(np.diff(model[:, :, 0], axis=0), axis=0)) < .06:
-        return None
+        return dict(accepted=False, reason="flat")
     pts = p[test]
     ys = pts[:, 1].astype(int)
     prediction = model[:, ys, 0] + model[:, ys, 1] * (2*pts[None, :, :1]/w - 1)
     actual = np.diff(offsets[:, test], axis=0)
-    residual = actual - np.diff(prediction, axis=0)
-    # 验证跨区域收益，拒绝仅优化单个移动物体的方案。
-    def score(delta):
-        loss = np.minimum(np.sum(delta**2, axis=2), 4.)
-        return np.sqrt(np.nanmedian(np.nanmean(loss[:, eligible], axis=0)))
     eligible = np.isfinite(actual[:, :, 0]).mean(axis=0) >= .65
     if eligible.sum() < 12:
-        return None
-    before, after = score(actual), score(residual)
+        return dict(accepted=False, reason="eligible")
     # 必须优于单一平移，避免把整幅一致的运动当作分行形变。
     shift = np.nanmedian(np.diff(v, axis=0), axis=1, keepdims=True)
-    baseline = score(actual - np.nan_to_num(shift))
-    if before < .08 or baseline < .08 or after > .85 * min(before, baseline):
+    baseline_delta = actual - np.nan_to_num(shift)
+    before_m = _window_metrics(actual, pts, eligible, w, h)
+    baseline_m = _window_metrics(baseline_delta, pts, eligible, w, h)
+    see = np.diff(prediction, axis=0)
+    chosen = None
+    last_after = None
+    for gain in (1., .7, .4, .2):
+        residual = actual - gain*see
+        after_m = _window_metrics(residual, pts, eligible, w, h)
+        last_after = after_m
+        if _quality_ok(after_m, before_m, baseline_m):
+            chosen = (gain, after_m)
+            break
+    if chosen is None:
+        return dict(accepted=False, reason="validation",
+                    before=before_m["median"], after=last_after["median"])
+    gain, after_m = chosen
+    return dict(accepted=True, field=model*gain,
+                before=float(before_m["median"]), after=float(after_m["median"]),
+                gain=gain, points=pts, actual=actual, eligible=eligible,
+                baseline_delta=baseline_delta, before_metrics=before_m,
+                after_metrics=after_m, baseline_metrics=baseline_m)
+
+
+def _window(seq, mid):
+    result = _fit_window(seq, mid)
+    if not result["accepted"]:
         return None
-    return model, float(before), float(after)
+    return result["field"], result["before"], result["after"]
 
 
 class RowStabilizer:
@@ -140,6 +267,9 @@ class RowStabilizer:
         self.frames = []
         self.path = None
         self.checks = []
+        self.blend_check = None
+        self._contributions = []
+        self.height = 0
 
     def add(self, gray, affine=None):
         if self.count < 12:
@@ -147,6 +277,7 @@ class RowStabilizer:
         h, w = gray.shape
         if self.path is None:
             self.width = w
+            self.height = h
             self.path = np.zeros((self.count, h+1, 2, 2), np.float32)
         if affine is not None:
             gray = cv2.warpAffine(gray, affine, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
@@ -157,23 +288,154 @@ class RowStabilizer:
             # 尾端不足一个窗口的部分复用最后一个有效中心的权重。
             last = end == self.count and end - self.center < 8
             mid = min(self.center, end-1) - self.start
-            result = _window(self.frames, mid) if len(self.frames) >= 8 else None
-            record = dict(start=self.start, end=end, accepted=result is not None)
-            if result is not None:
-                field, before, after = result
+            result = _fit_window(self.frames, mid) if len(self.frames) >= 8 else dict(accepted=False, reason="short")
+            record = dict(start=self.start, end=end, accepted=bool(result.get("accepted")))
+            if result.get("accepted"):
+                field = result["field"]
                 weight = 1 - abs(np.arange(self.start, end)-self.center)/self.step
                 if last:
                     weight[self.center-self.start:] = 1
-                self.path[self.start:end] += field * weight[:, None, None, None]
-                record.update(before_px=round(before, 4), after_px=round(after, 4))
+                contribution = dict(start=self.start, end=end, field=field,
+                                    weight=weight.astype(np.float32),
+                                    points=result["points"], actual=result["actual"],
+                                    eligible=result["eligible"],
+                                    before=result["before_metrics"],
+                                    baseline_delta=result["baseline_delta"],
+                                    baseline=result["baseline_metrics"],
+                                    check=len(self.checks))
+                self._contributions.append(contribution)
+                record.update(before_px=round(result["before"], 4),
+                              after_px=round(result["after"], 4),
+                              gain=round(result["gain"], 3),
+                              p95_before_px=round(result["before_metrics"]["p95"], 4),
+                              p95_after_px=round(result["after_metrics"]["p95"], 4),
+                              regions={
+                                  str(key): dict(
+                                      count=region["count"],
+                                      before_p95_px=round(result["before_metrics"]["regions"][key]["p95"], 4),
+                                      after_p95_px=round(region["p95"], 4),
+                                      baseline_p95_px=round(result["baseline_metrics"]["regions"][key]["p95"], 4))
+                                  for key, region in result["after_metrics"]["regions"].items()
+                                  if key in result["before_metrics"]["regions"]
+                                  and key in result["baseline_metrics"]["regions"]})
+            elif result.get("reason"):
+                record["reason"] = result["reason"]
             self.checks.append(record)
             if last:
+                self._finalize_blend()
                 self.frames.clear()
                 break
             self.center += self.step
             first = self.center - self.step
             self.frames = self.frames[first-self.start:]
             self.start = first
+
+    def _build_path(self, gains):
+        path = np.zeros_like(self.path)
+        for contribution, gain in zip(self._contributions, gains):
+            if gain <= 0:
+                continue
+            weight = contribution["weight"]*gain
+            path[contribution["start"]:contribution["end"]] += (
+                contribution["field"] * weight[:, None, None, None])
+        return path
+
+    def _validate_blend(self, path, gains):
+        after = []
+        passed = []
+        pooled_after, pooled_before, pooled_base = [], [], []
+        for contribution, gain in zip(self._contributions, gains):
+            if gain <= 0:
+                after.append(None)
+                passed.append(False)
+                continue
+            pts = contribution["points"]
+            ys = pts[:, 1].astype(int)
+            xnorm = 2*pts[:, :1]/self.width - 1
+            frames = path[contribution["start"]:contribution["end"]]
+            prediction = frames[:, ys, 0] + frames[:, ys, 1]*xnorm[None, :, :]
+            residual = contribution["actual"] - np.diff(prediction, axis=0)
+            metrics = _window_metrics(residual, pts, contribution["eligible"],
+                                      self.width, self.height)
+            ok = _quality_ok(metrics, contribution["before"], contribution["baseline"])
+            after.append(metrics)
+            passed.append(ok)
+            pooled_after.append(_point_loss(residual, contribution["eligible"]))
+            pooled_before.append(_point_loss(contribution["actual"], contribution["eligible"]))
+            pooled_base.append(_point_loss(contribution["baseline_delta"], contribution["eligible"]))
+        edge_ok = _edge_ok(path, limit=5.2, bend=.06)
+        if not pooled_after:
+            return after, passed, False, edge_ok
+        def summarize(parts):
+            values = np.concatenate(parts) if parts else np.array([])
+            values = values[np.isfinite(values)]
+            if not len(values):
+                return np.inf, np.inf
+            return float(np.sqrt(np.median(values))), float(np.sqrt(np.percentile(values, 95)))
+        a_med, a_p95 = summarize(pooled_after)
+        b_med, b_p95 = summarize(pooled_before)
+        k_med, k_p95 = summarize(pooled_base)
+        pooled_ok = (min(b_med, k_med) >= .08 and a_med <= .85*min(b_med, k_med) and
+                     a_p95 <= max(.95*b_p95, .04) and a_p95 <= max(1.02*k_p95, .06))
+        self._last_blend = dict(median_before=round(b_med, 4), median_after=round(a_med, 4),
+                                p95_before=round(b_p95, 4), p95_after=round(a_p95, 4),
+                                edge_ok=bool(edge_ok), pooled_ok=bool(pooled_ok))
+        return after, passed, pooled_ok, edge_ok
+
+    def _finalize_blend(self):
+        """Re-evaluate held-out points after overlap blending; attenuate or drop bad windows."""
+        if not self._contributions:
+            self.blend_check = dict(accepted=False, gain=0., reason="no_accepted_windows")
+            self._last_blend = {}
+            return
+        gains = [1.]*len(self._contributions)
+        accepted = False
+        path = self._build_path(gains)
+        edge_ok = pooled_ok = False
+        after = passed = None
+        for _ in range(len(self._contributions) + 1):
+            path = self._build_path(gains)
+            after, passed, pooled_ok, edge_ok = self._validate_blend(path, gains)
+            failing = [i for i, ok in enumerate(passed) if not ok and gains[i] > 0]
+            if failing:
+                for i in failing:
+                    gains[i] = 0.
+                continue
+            if pooled_ok and edge_ok and any(g > 0 for g in gains):
+                accepted = True
+                break
+            base = list(gains)
+            found = False
+            for level in (.75, .5, .25):
+                trial = [g*level for g in base]
+                trial_path = self._build_path(trial)
+                trail_after, trail_passed, trail_pool, trail_edge = self._validate_blend(trial_path, trial)
+                if trail_edge and trail_pool and all(ok or g <= 0 for ok, g in zip(trail_passed, trial)):
+                    gains, path, after, passed = trial, trial_path, trail_after, trail_passed
+                    edge_ok, pooled_ok = trail_edge, trail_pool
+                    found = accepted = True
+                    break
+            if found:
+                break
+            break
+        if not accepted:
+            gains = [0.]*len(self._contributions)
+            path = self._build_path(gains)
+            after, passed, pooled_ok, edge_ok = self._validate_blend(path, gains)
+        self.path[:] = path
+        for i, contribution in enumerate(self._contributions):
+            record = self.checks[contribution["check"]]
+            record["pre_accepted"] = bool(record.get("accepted"))
+            record["blend_gain"] = round(float(gains[i]), 3)
+            record["blend_accepted"] = bool(gains[i] > 0 and accepted and passed[i])
+            record["accepted"] = record["blend_accepted"]
+            if gains[i] > 0 and after[i] is not None:
+                record["blend_after_px"] = round(float(after[i]["median"]), 4)
+            if not record["accepted"]:
+                record["reason"] = "blend" if record.get("pre_accepted") else record.get("reason", "validation")
+        summary = dict(self._last_blend)
+        summary.update(accepted=bool(accepted), gain=round(max(gains) if gains else 0., 3))
+        self.blend_check = summary
 
     @property
     def active(self):

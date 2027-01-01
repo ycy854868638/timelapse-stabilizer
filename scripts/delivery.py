@@ -64,6 +64,11 @@ def _metrics(plan,good,miss,act):
     elif not qc.get("processed"):
         miss.append("无法量化增稳与去闪，"+qc["status"]+"。")
     else:
+        overall_worse = qc.get("status") == "变差"
+        # 只有已测量的证据才能写入【已生效】。跟踪不足、模拟编码等状态
+        # 即使部分指标变好，也只作未生效/待确认处理。
+        measured_status = qc.get("status") in (None, "已测量", "无改善", "变差")
+        warning_text = "；".join(qc.get("warnings") or [])
         for title,key,unit in (("增稳抖动","jitter_px","px"),("亮度波动","flicker_ev","EV")):
             old,new = qc["raw"][key],qc["processed"][key]
             value = f"{title} {old:g} → {new:g} {unit}"
@@ -72,14 +77,21 @@ def _metrics(plan,good,miss,act):
                 off = "去闪强度为零（"+plan.get("deflicker","本次参数")+"）"
             if key=="jitter_px" and plan.get("static_guard",{}).get("locked"):
                 off = "跟踪与静止抽样冲突，已停用几何补偿"
-            if new<old and not off:
+            if new<old and not off and not overall_worse and measured_status:
                 good.append(value+"。")
                 continue
-            reason = "无改善" if new>=old else "不计为处理效果"
+            if overall_worse:
+                reason = "变差" if new>=old else "整体复测为变差，不计为处理效果"
+            elif not measured_status:
+                reason = qc.get("status") or "复测状态未确认"
+            else:
+                reason = "无改善" if new>=old else "不计为处理效果"
             if lamps:
                 reason += "，集中亮灯期间优先保留真实亮度变化，保护仅影响去闪和时域混合"
             if off:
                 reason += "，"+off
+            if warning_text:
+                reason += "，"+warning_text
             miss.append(value+"，"+reason+"。")
     rows = plan.get("row_stabilization",{})
     windows = rows.get("windows",[])
@@ -103,7 +115,13 @@ def summary(plan,stopped=None):
         elif not (ref and ref.get("unresolved")):
             act.append("请按上方错误提示核对输入与参数，使用新的 --out 目录重试。")
     elif not plan.get("published"):
-        miss.append("母版未发布，"+("指定了 --no-master。" if plan.get("no_master") else "没有可核验的母版文件。"))
+        if plan.get("retained_master"):
+            miss.append("正式母版未发布，已保留待确认文件 "+str(plan["retained_master"])
+                        +"；需明确 --accept-quality 才保留正式母版。")
+            _metrics(plan,good,miss,act)
+            act.append("请复核画质证据；确认可接受后使用 --accept-quality 重跑并保留正式母版。")
+        else:
+            miss.append("母版未发布，"+("指定了 --no-master。" if plan.get("no_master") else "没有可核验的母版文件。"))
     else:
         _metrics(plan,good,miss,act)
     end = plan.get("endpoint") or {}

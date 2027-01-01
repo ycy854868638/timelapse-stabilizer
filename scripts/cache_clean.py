@@ -1,4 +1,5 @@
 """Conservative cache reclamation for completed RAW sequence runs."""
+import contextlib
 import json
 import os
 import re
@@ -8,9 +9,9 @@ import stat
 from pathlib import Path
 
 if __package__:
-    from . import tl_media, runlog
+    from . import tl_media, runlog, cache_guard
 else:
-    import tl_media, runlog
+    import tl_media, runlog, cache_guard
 
 
 def linked(path):
@@ -77,22 +78,26 @@ def clean(a):
             raise ValueError("没有找到包含 develop 的一级输出子目录")
     else:
         outputs = [root]
-    # Preflight the complete batch before any unlink. Never recurse or follow links.
-    entries = []
-    kept = 0
-    for out in outputs:
-        group = plan(out)
-        kept += sum(p.is_file() for d in (out,out/"develop",out/"develop"/"linear")
-                    for p in d.iterdir())-len(group)
-        print(f"{out.name}  {len(group)} 帧  {sum(x[-1] for _,x in group)/2**30:.3f} GiB")
-        entries.extend(group)
-    total = sum(x[-1] for _,x in entries)
-    print(f"共 {len(entries)} 个缓存文件，预计释放 {total/2**30:.3f} GiB，保留所查目录内 {kept} 个其他文件")
-    runlog.event("result",artifact="cache",files=len(entries),cache_bytes=total,dry_run=not a.yes)
-    if not a.yes:
-        print("仅预览，未删除。定稿确认后可加 --yes。")
-        return
-    remove_entries(root,entries)
+    with contextlib.ExitStack() as leases:
+        # Hold an exclusive lease before preflight and keep it through unlink.
+        for out in outputs:
+            leases.enter_context(cache_guard.lease(out,"exclusive"))
+        # Preflight the complete batch before any unlink. Never recurse or follow links.
+        entries = []
+        kept = 0
+        for out in outputs:
+            group = plan(out)
+            kept += sum(p.is_file() for d in (out,out/"develop",out/"develop"/"linear")
+                        for p in d.iterdir())-len(group)
+            print(f"{out.name}  {len(group)} 帧  {sum(x[-1] for _,x in group)/2**30:.3f} GiB")
+            entries.extend(group)
+        total = sum(x[-1] for _,x in entries)
+        print(f"共 {len(entries)} 个缓存文件，预计释放 {total/2**30:.3f} GiB，保留所查目录内 {kept} 个其他文件")
+        runlog.event("result",artifact="cache",files=len(entries),cache_bytes=total,dry_run=not a.yes)
+        if not a.yes:
+            print("仅预览，未删除。定稿确认后可加 --yes。")
+            return
+        remove_entries(root,entries)
 
 
 def remove_entries(root,entries,guard=None):
@@ -143,6 +148,11 @@ def finalize(a):
         raise ValueError("必须显式指定 --decision final 才能回收缓存，请先预览范围")
     out = safe_dir(a.out)
     reject_sources(out)
+    with cache_guard.lease(out,"exclusive"):
+        return _finalize(a,out)
+
+
+def _finalize(a,out):
     try:
         for p in (out/"analysis.json",out/"report.txt"):
             signature(p)

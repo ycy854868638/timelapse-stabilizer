@@ -1,6 +1,8 @@
 """Classify light patterns independently of camera motion and time JPG grades."""
+import hashlib
 import json
 import sys
+from pathlib import Path
 import cv2
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, median_filter
@@ -139,11 +141,15 @@ def analyze(files, a):
     a.city_monitor = None
     if info["selected"] == "city":
         if a.cmd == "inspect":
-            obs = np.stack([city_light.light_map(frame) for frame in samples])
-            info["city"] = city_light.describe(track, obs, ids, a.mode=="moving")
+            moving_hint = a.mode == "moving"
+            if a.mode == "auto":
+                moving_hint = city_light.estimate_moving(samples)
+            obs = city_light.observe_sequence(samples, moving=moving_hint)
+            info["city"] = city_light.describe(track, obs, ids, moving_hint)
             info["city"]["sampled"] = True
+            info["city"]["moving_sampling"] = bool(moving_hint)
         else:
-            a.city_monitor = city_light.Monitor(count)
+            a.city_monitor = city_light.Monitor(count, moving=a.mode != "static")
     if a.references:
         info["reference_frames"] = sorted(a.matches)
     return info
@@ -445,6 +451,245 @@ def style_cube(base,target):
     return cv2.cvtColor(lab,cv2.COLOR_Lab2BGR).reshape(grid.shape),shift.tolist()
 
 
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _json_digest(data):
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf8")).hexdigest()
+
+
+def _region_stats(bgr, regions):
+    """Median Lab per named region. Input is float BGR in [0,1]."""
+    lab = cv2.cvtColor(np.ascontiguousarray(bgr, dtype="f"), cv2.COLOR_BGR2Lab)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    chroma = np.hypot(a, b)
+    hue = np.degrees(np.arctan2(b, a))
+    h, w = L.shape
+    top = np.zeros((h, w), bool)
+    top[:max(1, h // 3)] = True
+    masks = {
+        "overall": np.ones((h, w), bool),
+        "shadow": L < 22,
+        "neutral": (chroma < 10) & (L > 22) & (L < 82),
+        "skin": (hue > -15) & (hue < 65) & (L > 35) & (L < 82) & (chroma > 8) & (chroma < 45),
+        "sky": top & (b < 0),
+    }
+    result = {}
+    for name in regions:
+        mask = masks[name]
+        count = int(mask.sum())
+        if count < max(32, int(.01 * h * w)):
+            continue
+        values = np.stack((L[mask], a[mask], b[mask]), axis=1)
+        med = np.median(values, axis=0)
+        item = dict(pixels=count, lab=med.tolist())
+        if name == "sky":
+            item["gradient"] = float(np.percentile(L[mask], 90) - np.percentile(L[mask], 10))
+        result[name] = item
+    return result
+
+
+def _transition_audit(a, files, ref):
+    """Check non-anchor frames between reference anchors for cast/flicker drift."""
+    anchors = sorted(int(i) for i in a.matches)
+    report = dict(anchors=anchors, probe_frames=[], probes=[], segments=[], regions=[],
+                  status="not_applicable", checks={}, notes=[])
+    if len(anchors) < 2 or len(files) <= len(anchors):
+        report["notes"].append("锚点少于两个或没有中间帧，跳过过渡段检查")
+        return report
+    probes = []
+    for left, right in zip(anchors, anchors[1:]):
+        if right - left < 2:
+            continue
+        span = right - left
+        picks = {left + max(1, round(span * q)) for q in (.25, .5, .75)}
+        probes.extend(sorted(i for i in picks if left < i < right))
+    probes = sorted(set(probes))
+    if len(probes) > 12:
+        picks = np.rint(np.linspace(0, len(probes) - 1, 12)).astype(int)
+        probes = [probes[i] for i in sorted(set(picks))]
+    if not probes:
+        report["notes"].append("锚点之间没有可抽样的非锚帧")
+        return report
+    report["probe_frames"] = probes
+    regions = ("overall", "shadow", "neutral", "skin", "sky")
+    report["regions"] = list(regions)
+    samples = {}
+
+    def sample_frame(i, box, shape):
+        src = files[i].linear()
+        h, w = src.shape[:2]
+        x, y, u, v = np.rint(np.asarray(box) * [w, h, w, h]).astype(int)
+        x, y = max(0, min(w - 1, x)), max(0, min(h - 1, y))
+        u, v = max(x + 1, min(w, u)), max(y + 1, min(h, v))
+        crop = cv2.resize(src[y:v, x:u], (int(shape[1]), int(shape[0])),
+                          interpolation=cv2.INTER_AREA)
+        base = a.grade.apply(crop, i).astype("f") / 65535
+        after = ref.apply(np.rint(base * 65535).astype(np.uint16), i).astype("f") / 65535
+        return _region_stats(base, regions), _region_stats(after, regions)
+
+    # Anchors provide the expected cast baseline at their exact phase values.
+    for k, i in enumerate(anchors):
+        box, target = a.ref_samples[i]
+        before_stats, after_stats = sample_frame(i, box, target.shape[:2])
+        samples[i] = dict(anchor=1, phase=float(k), before=before_stats, after=after_stats)
+    for i in probes:
+        left = max(j for j in anchors if j < i)
+        right = min(j for j in anchors if j > i)
+        t = (i - left) / (right - left)
+        b0, b1 = a.ref_samples[left][0], a.ref_samples[right][0]
+        box = np.asarray(b0, "f") * (1 - t) + np.asarray(b1, "f") * t
+        shape = a.ref_samples[left][1].shape[:2]
+        before_stats, after_stats = sample_frame(i, box, shape)
+        samples[i] = dict(anchor=0, phase=float(left + t * (right - left)),
+                          before=before_stats, after=after_stats, segment=[left, right])
+    # Compare intermediate casts to the interpolation of the two bounding anchor
+    # casts, and check frame-to-frame chroma/lightness jumps.
+    max_residual, max_chroma_jump, max_light_jump = 0.0, 0.0, 0.0
+    for i in probes:
+        item = samples[i]
+        left, right = item["segment"]
+        t = (i - left) / (right - left)
+        residuals = {}
+        for region in regions:
+            if region not in item["after"]:
+                continue
+            cur = np.asarray(item["after"][region]["lab"])
+            a0, a1 = samples[left]["after"].get(region), samples[right]["after"].get(region)
+            if a0 is None or a1 is None:
+                continue
+            expected = np.asarray(a0["lab"]) * (1 - t) + np.asarray(a1["lab"]) * t
+            residual = cur - expected
+            residuals[region] = residual.tolist()
+            max_residual = max(max_residual, float(np.max(np.abs(residual))))
+        item["residual"] = residuals
+        seg = report["segments"]
+        if not seg or seg[-1]["anchors"] != [left, right]:
+            seg.append(dict(anchors=[left, right], frames=[], max_lab_residual=0.0))
+        seg[-1]["frames"].append(i)
+        if residuals:
+            seg[-1]["max_lab_residual"] = max(
+                seg[-1]["max_lab_residual"],
+                max(float(np.max(np.abs(v))) for v in residuals.values()))
+        report["probes"].append(dict(frame=i, phase=item["phase"],
+                                     before=item["before"], after=item["after"],
+                                     residual=residuals))
+    ordered = sorted(samples)
+    jumps = []
+    for i0, i1 in zip(ordered, ordered[1:]):
+        s0, s1 = samples[i0], samples[i1]
+        for region in regions:
+            if region not in s0["after"] or region not in s1["after"]:
+                continue
+            delta = np.asarray(s1["after"][region]["lab"]) - np.asarray(s0["after"][region]["lab"])
+            light = abs(float(delta[0]))
+            chroma = float(np.hypot(delta[1], delta[2]))
+            max_light_jump = max(max_light_jump, light)
+            max_chroma_jump = max(max_chroma_jump, chroma)
+            if light > 8 or chroma > 5:
+                jumps.append(dict(frames=[i0, i1], region=region, delta_lab=delta.tolist()))
+    ratios = []
+    for i in probes:
+        before = samples[i]["before"].get("sky")
+        after = samples[i]["after"].get("sky")
+        if before and after and before.get("gradient", 0) > .5:
+            ratios.append(after.get("gradient", 0) / before["gradient"])
+    sky_ratio = float(np.median(ratios)) if ratios else None
+    checks = dict(
+        intermediate_sampled=len(probes) > 0,
+        anchors_consistent=max_residual <= 8.0,
+        temporal_chroma_stable=max_chroma_jump <= 8.0,
+        temporal_light_stable=max_light_jump <= 12.0,
+        sky_gradient_stable=sky_ratio is None or sky_ratio >= .4,
+    )
+    severe = (max_residual > 16.0 or max_chroma_jump > 12.0
+              or (sky_ratio is not None and sky_ratio < .25))
+    status = "pass" if all(checks.values()) else ("fail" if severe else "warning")
+    report.update(transitions=jumps, max_lab_residual=float(max_residual),
+                  max_chroma_jump=float(max_chroma_jump),
+                  max_light_jump=float(max_light_jump),
+                  sky_gradient_ratio=sky_ratio, checks=checks, status=status)
+    return report
+
+
+def write_reference_artifacts(out, config, meta, frames, tables, cubes, detail_gains, phase,
+                              assets=None, frame_count=None):
+    out = Path(out)
+    recipe = dict(config)
+    (out / "recipe.json").write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf8")
+    # Keep look.json as a clean recipe for older callers; never embed audit data.
+    (out / "look.json").write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf8")
+    np.savez_compressed(out / "reference_grade.npz", frames=frames, tables=tables,
+                        phase=phase, cubes=cubes, detail_gains=detail_gains)
+    assets = assets or []
+    (out / "reference_assets.json").write_text(
+        json.dumps(dict(count=len(assets), assets=assets), ensure_ascii=False, indent=2),
+        encoding="utf8")
+    audit = dict(meta)
+    audit.update(readonly=True, recipe_file="recipe.json", recipe_sha256=_sha256_file(out / "recipe.json"),
+                 recipe_params_sha256=_json_digest(recipe),
+                 lut_file="reference_grade.npz", lut_sha256=_sha256_file(out / "reference_grade.npz"),
+                 assets_file="reference_assets.json",
+                 assets_sha256=_sha256_file(out / "reference_assets.json"),
+                 anchors=[int(i) for i in frames],
+                 frame_count=int(frame_count if frame_count is not None else len(phase)),
+                 lut_summary=dict(frames=len(frames), cubes=list(np.shape(cubes)),
+                                  tables=list(np.shape(tables)), phase=len(phase)))
+    for name in ("transition.csv",):
+        path = out / name
+        if path.is_file():
+            audit[name.split(".")[0] + "_file"] = name
+            audit[name.split(".")[0] + "_sha256"] = _sha256_file(path)
+    (out / "audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf8")
+    check = verify_reference_artifacts(out)
+    audit["artifact_check"] = check
+    (out / "audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf8")
+    return audit
+
+
+def verify_reference_artifacts(out):
+    out = Path(out)
+    checks = {}
+    try:
+        recipe = json.loads((out / "recipe.json").read_text(encoding="utf8"))
+        audit = json.loads((out / "audit.json").read_text(encoding="utf8"))
+        assets = json.loads((out / "reference_assets.json").read_text(encoding="utf8"))
+        with np.load(out / "reference_grade.npz", allow_pickle=False) as lut:
+            frames = [int(i) for i in lut["frames"]]
+            phase = np.asarray(lut["phase"])
+            cubes = np.asarray(lut["cubes"])
+            tables = np.asarray(lut["tables"])
+            details = np.asarray(lut["detail_gains"])
+        checks["recipe_sha256"] = _sha256_file(out / "recipe.json") == audit.get("recipe_sha256")
+        checks["recipe_params"] = _json_digest(recipe) == audit.get("recipe_params_sha256")
+        checks["lut_sha256"] = _sha256_file(out / "reference_grade.npz") == audit.get("lut_sha256")
+        checks["assets_sha256"] = (
+            _sha256_file(out / "reference_assets.json") == audit.get("assets_sha256"))
+        if audit.get("transition_file"):
+            checks["transition_sha256"] = (
+                _sha256_file(out / audit["transition_file"]) == audit.get("transition_sha256"))
+        anchors = [int(i) for i in audit.get("anchors", [])]
+        checks["anchors"] = frames == anchors
+        checks["shapes"] = (
+            len(tables) == len(frames) == len(cubes) == len(details)
+            and int(audit.get("frame_count", len(phase))) == len(phase))
+        if frames and len(phase):
+            positions = phase[frames]
+            checks["anchor_phase"] = bool(np.allclose(positions, np.arange(len(frames)), atol=1e-6))
+        else:
+            checks["anchor_phase"] = False
+        checks["assets_count"] = int(assets.get("count", -1)) == len(anchors)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return dict(ok=False, checks=checks, error=str(exc))
+    return dict(ok=all(checks.values()), checks=checks)
+
+
 class ReferenceGrade:
     def __init__(self, a, files, out):
         frames = sorted(a.matches)
@@ -476,17 +721,35 @@ class ReferenceGrade:
             print(f"调色参考 {a.matches[i].name}，采样 {target.shape[0]*target.shape[1]} 像素",flush=True)
         self.phase = progress(*a.light_track, a.plan["scene"]["selected"], frames,
                               len(files), a.mode=="moving", a.plan["scene"].get("city"))
+        self.frames = frames
+        transition = _transition_audit(a, files, self)
+        if hasattr(a, "reference_info"):
+            a.reference_info["transition"] = transition
         np.savetxt(out/"transition.csv", np.c_[np.arange(len(files)),self.phase],
                    header="frame,reference_position",delimiter=",",comments="",fmt=["%d","%.8f"])
-        np.savez_compressed(out/"reference_grade.npz",frames=frames,tables=self.tables,
-                            phase=self.phase,cubes=self.cubes,detail_gains=self.detail_gains)
         meta = dict(model="trilinear-33",fit_metrics=metrics,domain="SDR display BGR",frames=frames,
                     file="reference_grade.npz",neutral_axis_bgr=[
                         np.round(cube[np.arange(33),np.arange(33),np.arange(33)].astype(float),5).tolist()
-                        for cube in self.cubes])
-        a.plan["grade"]["reference"] = meta
-        (out/"look.json").write_text(json.dumps(dict(a.grade.config,_reference_audit=meta),
-                                     ensure_ascii=False,indent=2),encoding="utf8")
+                        for cube in self.cubes],
+                    transition=transition,
+                    color_pipeline=dict(
+                        input="参考 JPG 按嵌入 ICC 转 sRGB，未标记按 sRGB",
+                        working="基础调色后的 SDR 显示域 BGR",
+                        lut="trilinear-33 显示域立方体 + 局部细节增益",
+                        output="SDR / BT.709 limited range / 10-bit 母版",
+                        note="母版 BT.709 标记不构成与具体监看设备观感一致的证明"))
+        assets = []
+        for i in frames:
+            item = dict(a.ref_meta[i])
+            source = Path(item["source"])
+            if source.is_file():
+                item["sha256"] = _sha256_file(source)
+                item["bytes"] = source.stat().st_size
+            assets.append(item)
+        audit = write_reference_artifacts(
+            out, a.grade.config, meta, frames, self.tables, self.cubes,
+            self.detail_gains, self.phase, assets=assets, frame_count=len(files))
+        a.plan["grade"]["reference"] = audit
 
     def apply(self, image, i):
         pos = self.phase[i]
@@ -506,30 +769,253 @@ GROUND_ERROR = "无法在星空素材上定位稳定区域，请指定有连续�
 
 class GroundFrame:
     """Geometry-only proxy. Retain continuous contours, suppress point sources."""
-    def __init__(self, source, reader):
+    def __init__(self, source, reader, roi=None):
         self.source, self.reader = source, reader
+        self.roi = roi
+        self.reliability = None
+        self.support_mask = None
+        self.support_view = None
+        self.rejected_mask = None
 
-    def proxy(self, width=None):
+    def set_roi(self, roi):
+        """Reselect the stable ground area. ROI is normalized left,top,right,bottom."""
+        self.roi = roi
+        self.reliability = None
+        self.support_mask = None
+        self.support_view = None
+        self.rejected_mask = None
+
+    @staticmethod
+    def _roi_mask(roi, w, h):
+        if roi is None:
+            return None
+        try:
+            x0, y0, x1, y1 = (float(v) for v in roi)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("地景 --roi 需要 left,top,right,bottom") from exc
+        if max(x0, y0, x1, y1) > 1.:
+            x0, x1 = x0/w, x1/w
+            y0, y1 = y0/h, y1/h
+        if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+            raise ValueError("地景 --roi 超出画面或无效")
+        mask = np.zeros((h, w), np.uint8)
+        left, top = round(x0*w), round(y0*h)
+        right, bottom = max(left+2, round(x1*w)), max(top+2, round(y1*h))
+        mask[top:bottom, left:right] = 1
+        return mask
+
+    @staticmethod
+    def _transient(g):
+        """Find compact stars and thin bright trails before contour extraction."""
+        h, w = g.shape
+        background = cv2.medianBlur(g, 15).astype("f")
+        contrast = g.astype("f") - background
+        mean = cv2.boxFilter(background, -1, (9, 9))
+        variance = cv2.boxFilter(background*background, -1, (9, 9)) - mean*mean
+        smooth = np.sqrt(np.maximum(variance, 0)) < 12
+        sky = (background < 95) & smooth
+        if sky.any():
+            values = contrast[sky]
+            middle = float(np.median(values))
+            spread = float(np.median(np.abs(values-middle)))
+            level = max(8., middle + 7*1.4826*spread)
+        else:
+            level = 8.
+        bright = np.uint8((contrast > np.maximum(level, 18+.55*background)) &
+                          (g > 90) & sky)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
+        transient = np.zeros((h, w), np.uint8)
+        stars = streaks = 0
+        max_area = max(500, int(.0025*w*h))
+        compact = max(36, int(.00012*w*h))
+        for i in range(1, count):
+            x, y, bw, bh, area = (int(v) for v in stats[i])
+            if area < 1 or area > max_area:
+                continue
+            aspect = max(bw, bh)/max(1, min(bw, bh))
+            fill = area/max(1, bw*bh)
+            if y + bh*.5 > .78*h:
+                continue
+            star = (area <= compact and bw <= 12 and bh <= 12)
+            trail = (max(bw, bh) >= 14 and aspect >= 3.2 and
+                     min(bw, bh) <= max(18, int(.03*w)) and fill <= .70)
+            if star or trail:
+                transient[labels == i] = 255
+                if trail:
+                    streaks += 1
+                else:
+                    stars += 1
+        return transient, stars, streaks
+
+    @staticmethod
+    def _support(edges, transient, roi, w, h):
+        work = edges.copy()
+        if roi is not None:
+            work[roi == 0] = 0
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(work)
+        keep = np.zeros(count, bool)
+        for i in range(1, count):
+            x, y, bw, bh, area = (int(v) for v in stats[i])
+            if area < 40 or bw < 20:
+                continue
+            local = labels[y:y+bh, x:x+bw] == i
+            ys, xs = np.nonzero(local)
+            gy, gx = ys+y, xs+x
+            if roi is None:
+                if y+bh <= .35*h:
+                    continue
+                if transient is not None and transient[gy, gx].mean() > .15:
+                    continue
+            else:
+                if len(gy) < 20:
+                    continue
+            keep[i] = True
+        return np.uint8(keep[labels])*255
+
+    @staticmethod
+    def _position(mask, transient, w, h, roi_used, texture=None):
+        ys, xs = np.nonzero(mask)
+        count = len(xs)
+        if not count:
+            return dict(reliable=False, score=0., pixels=0), 0
+        span = float(np.ptp(xs))
+        horizon = float(np.percentile(ys, 10)/h)
+        bottom = float(np.mean(ys >= .55*h))
+        rows = float(len(np.unique(ys))/max(1, h))
+        edge_density = cv2.GaussianBlur(np.uint8(mask > 0).astype("f"),
+                                        (0, 0), max(4., h*.008))
+        local = float(edge_density[ys, xs].mean())
+        if roi_used:
+            reliable = count >= 20
+            score = min(1., count/80.) if reliable else 0.
+        else:
+            textured = True if texture is None else texture >= 3.5
+            reliable = (count >= 80 and span >= .18*w and horizon >= .28 and
+                        bottom >= .35 and rows >= .025 and local >= .035 and textured)
+            score = min(1., count/400.)*.35 + min(1., span/max(1., .4*w))*.25 + \
+                    min(1., local/.12)*.20 + min(1., rows/.15)*.10 + \
+                    (min(1., texture/8.) if texture is not None else 1.)*.10
+        info = dict(reliable=bool(reliable), score=round(float(score), 3),
+                    pixels=int(count), components=int(cv2.connectedComponents(mask)[0]-1),
+                    span_ratio=round(span/max(1, w), 3),
+                    horizon_ratio=round(horizon, 3),
+                    bottom_ratio=round(bottom, 3),
+                    row_ratio=round(rows, 3),
+                    local_density=round(local, 3),
+                    texture=round(float(texture), 3) if texture is not None else None,
+                    manual_roi=bool(roi_used))
+        return info, count
+
+    @staticmethod
+    def _sky_reliability(clean_mask, raw_mask, transient, stars, streaks, w, h):
+        inter = np.sum((clean_mask > 0) & (raw_mask > 0))
+        union = np.sum((clean_mask > 0) | (raw_mask > 0))
+        iou = float(inter/union) if union else 1.
+        selected = int(np.sum((clean_mask > 0) & (transient > 0)))
+        transient_pixels = int(np.sum(transient > 0))
+        selected_fraction = selected/max(1, transient_pixels)
+        if np.any(clean_mask > 0) and np.any(raw_mask > 0):
+            cy, cx = np.nonzero(clean_mask > 0)
+            ry, rx = np.nonzero(raw_mask > 0)
+            shift = float(np.hypot(cx.mean()-rx.mean(), cy.mean()-ry.mean()))
+        else:
+            shift = 0. if not transient_pixels else float(w)
+        reliable = (selected_fraction <= .05 and iou >= .68 and shift <= .025*w)
+        return dict(reliable=bool(reliable),
+                    score=round(float(max(0., 1-selected_fraction)*min(1., iou)), 3),
+                    stars=int(stars), streaks=int(streaks),
+                    transient_pixels=transient_pixels,
+                    selected_fraction=round(float(selected_fraction), 3),
+                    clean_raw_iou=round(iou, 3),
+                    ground_shift_px=round(shift, 2))
+
+    @staticmethod
+    def _preview(g, mask, transient, roi, w, h):
+        base = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+        view = np.clip(base.astype("f")*.52, 0, 255).astype(np.uint8)
+        if transient is not None and transient.any():
+            red = transient > 0
+            view[red] = (view[red]*.25 + np.array([40, 40, 230], "f")*.75).astype(np.uint8)
+        if mask is not None and mask.any():
+            green = mask > 0
+            view[green] = (view[green]*.20 + np.array([40, 230, 40], "f")*.80).astype(np.uint8)
+            soft = cv2.GaussianBlur(cv2.dilate(np.uint8(green), np.ones((9, 9), np.uint8)).astype("f"),
+                                    (0, 0), 2.)
+            tint = np.clip(soft*.12, 0, .35)[..., None]
+            view = (view*(1-tint) + np.array([40, 230, 40], "f")*tint).astype(np.uint8)
+        if roi is not None:
+            ys, xs = np.nonzero(roi)
+            if len(xs):
+                cv2.rectangle(view, (int(xs.min()), int(ys.min())),
+                              (int(xs.max()), int(ys.max())), (30, 210, 240), 1)
+        return view
+
+    def proxy(self, width=None, roi=None):
         img = self.reader(self.source)
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        elif img.shape[2] == 4:
+            img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
         h, w = img.shape[:2]
         pw = min(960,w)
         g = cv2.resize(cv2.cvtColor(img,cv2.COLOR_BGR2GRAY),
                        (pw,round(h*pw/w)),interpolation=cv2.INTER_AREA)
-        clean = cv2.morphologyEx(g,cv2.MORPH_OPEN,np.ones((5,5),np.uint8))
-        clean = cv2.GaussianBlur(clean,(5,5),1)
-        edges = cv2.Canny(clean,8,22,L2gradient=True)
-        _,labels,stats,_ = cv2.connectedComponentsWithStats(edges)
-        x,y,bw,bh,size = stats.T
-        keep = (size >= 40) & (bw >= 20) & (y+bh > len(g)*.35)
-        keep[0] = False
-        self.contour_count = int(keep.sum())
-        mask = np.uint8(keep[labels])
-        ys,xs = np.nonzero(mask)
-        if len(xs)<80 or np.ptp(xs)<.18*pw:
+        ph = g.shape[0]
+        active_roi = self.roi if roi is None else roi
+        roi_mask = self._roi_mask(active_roi, pw, ph)
+        transient, stars, streaks = self._transient(g)
+        grown = cv2.dilate(transient, np.ones((5, 5), np.uint8))
+        median = cv2.medianBlur(g, 15)
+        cleaned = g.copy()
+        cleaned[grown > 0] = median[grown > 0]
+        clean = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        clean = cv2.GaussianBlur(clean, (5, 5), 1)
+        edges = cv2.Canny(clean, 8, 22, L2gradient=True)
+        edges[grown > 0] = 0
+        raw = cv2.morphologyEx(g, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        raw = cv2.GaussianBlur(raw, (5, 5), 1)
+        raw_edges = cv2.Canny(raw, 8, 22, L2gradient=True)
+        mask = self._support(edges, transient, roi_mask, pw, ph)
+        raw_mask = self._support(raw_edges, transient, roi_mask, pw, ph)
+        detail = cleaned.astype("f") - cv2.GaussianBlur(cleaned, (0, 0), 5)
+        energy = cv2.GaussianBlur(detail*detail, (0, 0), 3)
+        near = cv2.dilate(mask, np.ones((9, 9), np.uint8)) > 0
+        texture = float(np.sqrt(energy[near].mean())) if near.any() else 0.
+        position, pixels = self._position(mask, transient, pw, ph,
+                                          roi_mask is not None, texture)
+        sky = self._sky_reliability(mask, raw_mask, transient, stars, streaks, pw, ph)
+        reliable = bool(position["reliable"] and (sky["reliable"] or roi_mask is not None))
+        self.contour_count = int(cv2.connectedComponents(mask)[0]-1)
+        self.support_mask = mask
+        self.rejected_mask = transient
+        self.support_view = self._preview(g, mask, transient, roi_mask, pw, ph)
+        self.reliability = dict(reliable=reliable,
+                                reason=None if reliable else
+                                ("ground_position" if not position["reliable"] else "star_trail_continuity"),
+                                ground_position=position,
+                                star_trail_continuity=sky)
+        if not reliable or pixels < 20:
             raise ValueError(GROUND_ERROR)
         # Feather support around real contours without introducing a hard ROI edge.
         support = cv2.GaussianBlur(cv2.dilate(mask,np.ones((19,19),np.uint8)).astype('f'),(0,0),4)
         detail = clean.astype('f') - cv2.GaussianBlur(clean,(0,0),5)
         view = np.clip(128+support*detail*5,0,255).astype('uint8')
         ow = width or w
-        return cv2.cvtColor(cv2.resize(view,(ow,round(h*ow/w))),cv2.COLOR_GRAY2BGR)
+        return cv2.cvtColor(cv2.resize(view,(ow,round(ph*ow/pw))),cv2.COLOR_GRAY2BGR)
+
+    def preview(self):
+        """Return the contour support image (green retained, red rejected stars/trails)."""
+        if self.support_view is None:
+            self.proxy()
+        return self.support_view
+
+    def save_support(self, path):
+        """Write the contour support image for inspection or manual ROI reselection."""
+        from pathlib import Path
+        view = self.preview()
+        path = Path(path)
+        ok, data = cv2.imencode(path.suffix or ".png", view)
+        if not ok:
+            raise ValueError(f"无法保存地景支持图 {path.name}")
+        path.write_bytes(data.tobytes())
+        return path

@@ -48,6 +48,12 @@ def features(bgr):
             slopes = dy.astype(float)*np.sign(dx)
             roads = min(np.sum(slopes>20),np.sum(slopes<-20))
     open_sky = np.mean((blur < 85) & flat)
+    # At dusk a distant city can have many warm point lights but no resolved
+    # building edges. Require broad coverage below and a quiet upper sky.
+    peaks = (gray > 65) & (gray.astype("f") - cv2.GaussianBlur(gray, (0,0), 3) > 26)
+    warm_points = peaks & (bgr[:,:,2] > 1.25 * bgr[:,:,0])
+    cells = cv2.resize(warm_points[180:].astype("f"), (16,8), interpolation=cv2.INTER_AREA)
+    distant = int((cells > .003).sum()) if peaks[:120].sum() < 12 else 0
     # Robust log luminance and warm/cool balance. Isolated stars, cars and the sun
     # contribute little to these statistics.
     small = cv2.resize(bgr, (80,45), interpolation=cv2.INTER_AREA).astype('f')
@@ -56,7 +62,7 @@ def features(bgr):
     return np.array([stars, lit, np.median(sky), np.median(ground),
                      np.log2(np.median(luma[:20])+5), np.log2(np.median(luma[26:])+5),
                      np.median(warm[:20]), np.median(warm[26:]),
-                     np.log2(np.percentile(luma[:23], 85)+5), lights.mean(), runs.sum(), open_sky, roads])
+                     np.log2(np.percentile(luma[:23], 85)+5), lights.mean(), runs.sum(), open_sky, roads, distant])
 
 
 def classify(track, override="auto"):
@@ -66,6 +72,8 @@ def classify(track, override="auto"):
     urban = (lamps >= 26) & (ground < 125) & (track[:,10] > 350)
     if track.shape[1]>12:
         urban |= (lamps>=32) & (ground<125) & (track[:,12]>=2)
+    if track.shape[1] > 13:
+        urban |= dark & (ground < 90) & (track[:,13] >= 40)
     required = max(2, int(np.ceil(.10*len(track))))
     # Repeated structured city lights outrank compact highlights in the sky.
     if np.sum(urban) >= max(2, int(np.ceil(.06*len(track)))) or np.median(track[:,10]) > 2600:

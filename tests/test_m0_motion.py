@@ -54,6 +54,28 @@ def marker_centroid(gray):
 
 
 class StaticGuard(unittest.TestCase):
+    def test_dim_city_uses_buildings_not_isolated_bright_pixels(self):
+        # A bright sky outside the tracking region must not set its contrast.
+        base = np.clip(texture(marker=False) * .28 + 5, 12, 56).astype(np.uint8)
+        base[:116] = 135
+        roi = [.07, .38, .93, .9]
+        before = base.copy()
+        with tempfile.TemporaryDirectory() as tmp:
+            files = write_sequence(Path(tmp), base, 4, shift_at=1, dx=5)
+            shifts, _, _, _ = tl.measure(files, roi, collect_samples=False)
+            self.assertAlmostEqual(shifts[1][0], 5, delta=.25)
+            self.assertAlmostEqual(shifts[1][1], 0, delta=.25)
+            self.assertAlmostEqual(shifts[2][0], 0, delta=.1)
+            np.testing.assert_array_equal(cv2.imread(str(files[0])), before)
+
+    def test_blank_dark_ground_still_refuses_tracking(self):
+        base = np.full((360, 640, 3), 22, np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            files = write_sequence(Path(tmp), base, 3)
+            with self.assertRaisesRegex(SystemExit, "特征点不足"):
+                tl.measure(files, [.1, .2, .9, .9], collect_samples=False)
+
+
     def test_real_six_pixel_jolt_preserved_and_marker_residual(self):
         roi = [0.1, 0.1, 0.9, 0.9]
         with tempfile.TemporaryDirectory() as tmp:

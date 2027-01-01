@@ -180,8 +180,8 @@ def ffmpeg_exe(explicit: str | None) -> str:
     return "ffmpeg"
 
 
-def bandpass(g, sigma=5.0):
-    z = np.log2(np.maximum(g.astype(np.float32), 60.0))
+def bandpass(g, sigma=5.0, *, floor=60.0):
+    z = np.log2(np.maximum(g.astype(np.float32), floor))
     z -= cv2.GaussianBlur(z, (0, 0), sigma)
     return np.uint8(np.clip(128.0 + 60.0 * z, 0, 255))
 
@@ -217,18 +217,26 @@ def measure(files, roi, collect_samples=True, rows=None, monitor=None, exclude=N
         g = cv2.cvtColor(full, cv2.COLOR_BGR2GRAY)
         g = cv2.resize(g, (pw, ph), interpolation=cv2.INTER_AREA)
         proxy = g
-        g = bandpass(g)
 
         if ref is None:
-            ref = g
             x0, y0 = int(roi[0] * pw), int(roi[1] * ph)
             x1, y1 = int(roi[2] * pw), int(roi[3] * ph)
-            mask = np.zeros_like(ref)
+            mask = np.zeros_like(proxy)
             mask[max(0, y0):min(ph, y1), max(0, x0):min(pw, x1)] = 255
             for box in (exclude or []):
                 ex, ey, eu, ev = np.rint(
                     np.asarray(box, np.float64)*[pw, ph, pw, ph]).astype(int)
                 mask[max(0, ey):min(ph, ev), max(0, ex):min(pw, eu)] = 0
+            # The fixed log floor can flatten an entire twilight city. Choose
+            # once on the unmasked reference ground, keeping the same transfer
+            # for every frame. Leave bright, flat and star-contour inputs alone.
+            floor = 60.0
+            ground = proxy[mask != 0]
+            if ground.size and not isinstance(p, scene_grade.GroundFrame):
+                low, high = np.percentile(ground, [10, 90])
+                if high < floor and high - low >= 8:
+                    floor = max(8.0, float(low) * .75)
+            ref = bandpass(proxy, floor=floor)
             pts = cv2.goodFeaturesToTrack(ref, 1400, 0.008, 10, mask=mask, blockSize=7)
             if pts is None or len(pts) < 12:
                 if isinstance(p,scene_grade.GroundFrame):
@@ -241,6 +249,7 @@ def measure(files, roi, collect_samples=True, rows=None, monitor=None, exclude=N
                 samples.append(cv2.resize(full, (pw, ph), interpolation=cv2.INTER_AREA))
             continue
 
+        g = bandpass(proxy, floor=floor)
         q, st, err = cv2.calcOpticalFlowPyrLK(ref, g, pts, None, winSize=(31, 31), maxLevel=3)
         good = (st.ravel() == 1) & (err.ravel() < 18)
         aa = pts.reshape(-1, 2)[good]

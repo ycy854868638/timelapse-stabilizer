@@ -435,7 +435,7 @@ def select(a, image_ext, key):
     root = a.source.resolve()
     if not root.is_dir():
         raise ValueError(f"找不到序列目录 {root}")
-    names = [f for f in root.iterdir() if f.is_file()]
+    names = [f for f in root.iterdir() if cache_guard.is_source_file(f)]
     raw = [f for f in names if f.suffix.lower()[1:] in RAW_EXT]
     photos = [f for f in names if f.suffix.lower() in image_ext]
     marker = root / "cache.json"

@@ -228,10 +228,15 @@ def find_cache_root(source,input_mode="auto"):
     return None
 
 
+def is_source_file(path):
+    """AppleDouble sidecars on external volumes share the photo extension."""
+    return not path.name.startswith("._") and path.is_file()
+
+
 def inventory(root,extensions):
     def key(p):
         return [int(x) if i%2 else x.casefold() for i,x in enumerate(re.split(r"(\d+)",p.name))]
-    files = sorted((p for p in root.iterdir() if p.suffix[1:].lower() in extensions and p.is_file()),key=key)
+    files = sorted((p for p in root.iterdir() if p.suffix[1:].lower() in extensions and is_source_file(p)),key=key)
     entries = []
     for p in files:
         st = p.stat()

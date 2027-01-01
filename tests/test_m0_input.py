@@ -50,6 +50,22 @@ class OrderingAndPreflight(unittest.TestCase):
                 [p.name for p in media.sort_paths([Path(n) for n in rotated], tl.natural_key)],
                 first)
 
+    def test_appledouble_files_do_not_change_raw_selection_or_cache_identity(self):
+        names = ["frame1.CR3", "frame2.CR3", "frame10.CR3"]
+        for name in names:
+            (self.root / name).write_bytes(b"raw")
+        _, before = media.cache_guard.inventory(self.root, {"cr3"})
+        for name in names:
+            (self.root / ("._" + name)).write_bytes(b"metadata")
+        args = SimpleNamespace(source=self.root, input="auto", raw_ext=None,
+                               limit=0, cmd="inspect", look=None, references=None)
+        kind, files = media.select(args, (".jpg",), tl.natural_key)
+        self.assertEqual(kind, "raw")
+        self.assertEqual([f.name for f in files], names)
+        inventory, after = media.cache_guard.inventory(self.root, {"cr3"})
+        self.assertEqual(inventory, files)
+        self.assertEqual(after, before)
+
     def test_select_is_stable_and_deterministic(self):
         for name in ("B1.jpg", "A1.jpg", "sun.jpg", "moon.jpg"):
             write_gray_jpg(self.root / name)

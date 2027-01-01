@@ -11,12 +11,21 @@ PYTHON = RUNTIME / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
 def prepare():
-    video = sys.argv[1:2] in (["deblow"], ["doctor"])
+    diagnostic = sys.argv[1:2] == ["doctor"]
+    video = sys.argv[1:2] == ["deblow"]
     required = ["cv2", "numpy", "scipy", "PIL", "imageio_ffmpeg", "rawpy"]
     if video:
         required.append("av")
     if all(find_spec(name) for name in required):
         return
+    missing = [name for name in required if not find_spec(name)]
+    if diagnostic:
+        raise SystemExit("doctor 缺少运行依赖 " + ", ".join(missing) +
+                         "；诊断模式不会联网安装或创建环境。")
+    offline = os.environ.get("TIMELAPSE_OFFLINE","").strip().lower() in ("1","true","yes","on")
+    if offline or not os.access(ROOT,os.W_OK):
+        raise SystemExit("缺少运行依赖 " + ", ".join(missing) +
+                         "；离线或只读安装目录不会联网创建环境或安装依赖。")
 
     managed = Path(sys.prefix).resolve() == RUNTIME.resolve()
     if not managed:

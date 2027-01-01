@@ -9,9 +9,9 @@ description: 处理 RAW、JPG、PNG、TIFF 延时序列，支持 RAW 显影、�
 
 ## 首次运行
 
-把技能解压到可写目录。在技能根目录用 Windows PowerShell 执行 `.\start.cmd doctor`，macOS 执行 `sh start.sh doctor`。首次运行需访问 PyPI 和 GitHub。启动器校验 uv，准备 Python 3.12 和独立的 `.runtime`，检查 RAW 模块及 FFmpeg 8 位和 10 位编码。Windows x64 使用已验证的依赖版本。后续复用环境。macOS 和 Windows ARM64 待实机验证。
+把技能解压到可写目录。初次安装完整依赖时，在技能根目录用 Windows PowerShell 执行 `.\start.cmd deblow --help`，macOS 执行 `sh start.sh deblow --help`。这一步只准备依赖并显示帮助，不处理素材。随后执行同一启动器的 `doctor` 子命令。首次运行需访问 PyPI 和 GitHub。启动器校验 uv，准备 Python 3.12 和独立的 `.runtime`，检查 RAW 模块及 FFmpeg 8 位和 10 位编码。Windows x64 使用已验证的依赖版本。后续复用环境。macOS 和 Windows ARM64 待实机验证。
 
-执行下文示例时，Windows 将 `python scripts/timelapse.py` 替换为 `.\start.cmd`，macOS 替换为 `sh start.sh`。可直接运行任务，缺少依赖时会自动安装，独立视频修复和 doctor 会准备 PyAV。已有 Python 可沿用原命令。若首次联网中断，恢复网络后重试。缺少中文字体时对比片使用英文标注。
+执行下文示例时，Windows 将 `python scripts/timelapse.py` 替换为 `.\start.cmd`，macOS 替换为 `sh start.sh`。可直接运行任务，缺少依赖时会自动安装，独立视频修复会准备 PyAV。`doctor` 检查 Python 包，不会补装缺少的包，但可能首次下载 RAW 模块。离线检查需事先准备好环境和 RAW 模块，再设置 `TIMELAPSE_OFFLINE=1`，用已安装依赖的 Python 运行 `python scripts/timelapse.py doctor`。已有 Python 可沿用原命令。若首次联网中断，恢复网络后重试。缺少中文字体时对比片使用英文标注。
 
 
 ## 可选：过曝区域修复（用户明确要求时）
@@ -67,7 +67,7 @@ python scripts/timelapse.py inspect "D:/素材/镜头01"
 
 读取 JSON 的 `selected_mode`、`kind`、`roi`。静态和移动模式可直接继续。大幅转向、推拉、横移等标签描述画面运动，不能当作摄像机的实际航迹。不要用截断的前几帧代表完整序列。
 
-- `static` 用首帧对齐。自动识别的固定镜头默认不锁山，避免抹平车流、树叶和水面。需要锁山时显式用 `--mode static`，有云海时限定 `--band y0 y1`，并检查 skyline-preview.jpg。关闭山体锁帧可加 `--no-lock`。
+- `static` 用首帧对齐。自动识别和手动指定的固定镜头均默认不锁山，避免抹平车流、树叶和水面。需要锁山时确认蒙版后用 `--mode static --lock`，有云海时限定 `--band y0 y1`，并检查 skyline-preview.jpg。关闭山体锁帧可加 `--no-lock`。
 - `moving` 保留运镜，关闭山体锁帧。自动选择配准、平滑窗口和安全裁切。大幅转向时自动保留缩放换向。显式指定 `--smooth` 时保持指定窗口。
 - `uncertain` 可能来自慢漂、悬停、区间跟踪丢失、弱纹理或少于 8 帧。先排查混入其他镜头或跟踪区选错。若另有可靠地物，指定 `--roi` 重测。仍无法判断且用户没有指明类型时，只问一次「这段要保持画面固定，还是保留相机的移动和转向？」在获得答案前不要强行锁定首帧。脚本在自动判断不确定时停止渲染。
 
@@ -90,9 +90,10 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/试片/镜头01" 
 python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/交付/镜头01"
 ```
 
-- 区域自动选取持续具有纹理的水平带。流云、水面或近景干扰时，手动圈定覆盖建筑或地形的区域，例如 `--roi 0.08 0.42 0.92 0.78`。坐标顺序为左、上、右、下，范围 0 到 1。
+- 区域自动选取持续具有纹理的水平带。流云、水面或近景干扰时，手动圈定覆盖建筑或地形的区域，例如 `--roi 0.08 0.42 0.92 0.78`。坐标顺序为左、上、右、下，范围 0 到 1。可重复传入 `--exclude x0 y0 x1 y1` 排除干扰区。暗景优先选有稳定纹理的建筑或地形。
 - 移动模式抽样比较 Grid 和 ECC 的偏差与有效帧对数，无法可靠选择则停下。可手选 `--reg grid`，对区域内光流拟合全局相似变换。跟踪丢失时自动选择的 grid 可回退至链式 LK。星空仅用地景轮廓跟踪，禁止锁星或自动回退到其他图层。ECC 使用全画幅。前后景视差明显时要检查主要建筑和画面边缘。
 - 自动去闪比较左右区域跟踪点的同步亮度波动。需要覆盖时使用 `--deflicker`、`--no-deflicker` 或 `--defl-strength 0.5`。真实全局光照突变可能被识别为闪烁。先检查夕阳、云影和灯光，再决定调整强度。
+- 用户指定输出规格时按要求设置，例如 `--width 7680 --height 4320 --fps 24000/1001 --bitrate 180M`。裁切后可用像素不足时，告知可用尺寸。只有用户明确允许放大时才能加 `--allow-upscale`。
 - `--compare-hq` 提高对比片码率上限至 65 Mbps，适合楼群纹理和轻微闪烁。默认上限 30 Mbps。播放卡顿时结合解码复测判断。
 
 ## 验收
@@ -101,13 +102,13 @@ python scripts/timelapse.py run "D:/素材/镜头01" --out "D:/交付/镜头01"
 
 处理失败时先核查 stopped_at 和错误提示。输入配置、缓存或已有文件导致的失败可能在输出旁生成独立的 -failed- 诊断目录。涉及原片目录或无法安全落盘时只给控制台提示。失败诊断不用于定稿、清理或续写，严禁把旧目录当作新结果。
 
-查看 analysis.json、report.txt 和 shifts.csv。原有去闪启用时另有 exposure.csv。区域去闪看 tracks.csv 和 jumps.json。RAW 或调色的实际补偿查 correction.npz。自动模式默认复测首条对比片，手动模式加 `--verify` 启用。对比片上栏为同裁切范围的原片（RAW 做基础显影），下栏为处理版，每栏 1920×1080。只交付用户要求的成品。
+查看 analysis.json、report.txt 和 shifts.csv。原有去闪启用时另有 exposure.csv。区域去闪看 tracks.csv 和 jumps.json。RAW 或调色的实际补偿查 correction.npz。默认复测解码后的母版与同裁切范围的原片。仅生成对比片时复测第一条对比片的上下栏。只要母版时使用 `--no-compare --verify`，单独指定 `--no-compare` 会跳过画质复测。对比片上栏为同裁切范围的原片（RAW 做基础显影），下栏为处理版，每栏 1920×1080。只交付用户要求的成品。
 
 复测看 `comparison` 中的帧数、覆盖率、`raw` 和 `processed`。比较高频平移抖动 jitter_px 和短期亮度波动 flicker_ev。数值只描述取样区域，不能说明所有近景与远景都已稳定。覆盖不足或有警告时明确说明，检查跟踪区域和编码，必要时更换参数另存试片。不要用平滑后的理论轨迹代替成片实测。
 
 详见 [README.md](README.md) 中的参数和编码规格。
 
-复测告警会非零退出。检查 analysis.json 和 shifts.csv，禁止将 unchecked- 前缀的文件作为正式母版。未启用复测时不能宣称复测通过。
+普通母版以 `analysis.json` 的 `published` 为交付依据。进程正常退出也可能只保留 `unchecked-` 文件。未复测或画质告警时，先核对 `quality` 和 `delivery_decision`，不要把未发布文件当成成片。只有用户明确接受风险后才可用 `--accept-quality` 另存重跑。该参数不能跳过完整性检查。
 
 ## 运行日志
 
